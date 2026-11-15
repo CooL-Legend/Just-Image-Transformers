@@ -14,7 +14,7 @@ import math
 import torch
 import torch.nn as nn
 
-from transformer import DiTBlock, RMSNorm, sinusoidal_time_embedding, modulate
+from .transformer import DiTBlock, RMSNorm, sinusoidal_time_embedding, modulate
 
 
 class JiT(nn.Module):

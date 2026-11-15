@@ -3,7 +3,7 @@ Generate samples from a trained JiT checkpoint. All knobs live in config.py
 (`ckpt_path`, `sample_n`, `sample_classes`, `sample_out`, `sample_seed`,
 `cfg_scale`, `num_sampling_steps`). Run:
 
-    python sample.py
+    python -m jit.sample
 """
 import math
 from pathlib import Path
@@ -11,16 +11,17 @@ from pathlib import Path
 import torch
 from torchvision.utils import save_image
 
-from config import ACTIVE as cfg
-from data import denormalize
-from diffusion import euler_sample
-from model import JiT
+from .config import ACTIVE as cfg
+from .data import denormalize
+from .diffusion import euler_sample
+from .model import JiT
+from .runtime import get_device
 
 
 def main():
     torch.manual_seed(cfg.sample_seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(get_device())
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
 
     # Architecture must match the trained model — read from the checkpoint's saved cfg.

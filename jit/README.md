@@ -6,7 +6,7 @@ A minimal faithful reimplementation of **JiT** (Li & He, *Back to Basics: Let De
 
 ## What's included
 
-- **JiT-B/16 architecture** — 12 layers, 768 hidden, 12 heads, patch 16, bottleneck patch embedding 768→128→768.
+- **JiT-B/16 architecture** — 12 layers in the paper (the current testing config uses 6), 768 hidden, 12 heads, patch 16, bottleneck patch embedding 768→128→768.
 - **Transformer baseline** from Tab. 4: SwiGLU + RMSNorm + qk-norm + adaLN-Zero conditioning.
 - **x-prediction + v-loss** training (Eq. 6, Alg. 1).
 - **Logit-normal time sampling** (µ=−0.8, σ=0.8).
@@ -21,63 +21,46 @@ Deferred (additive to Tab. 4 "+RoPE" and "+in-context class tokens" rows — lay
 - Multi-decay EMA sweep.
 - Heun sampler, CFG interval.
 
-## Setup
+## Setup and configuration
+
+From the repository root:
 
 ```bash
-# From the repository root:
-conda env create -f environment.yml
+conda env create -f environment.yml  # Skip if torch-mps already exists.
 conda activate torch-mps
-cd JIT
 ```
+
+Edit `ACTIVE` and the fields in `jit/config.py`. The scripts read this configuration directly.
 
 ## Data
 
-Point `--data_root` at any `ImageFolder`-layout directory:
+The default dataset location is `data/images/` at the repository root, with one subfolder per class:
 
-```
-my_small_imagenet/
-    bird_goldfinch/
-        000.jpg
-        001.jpg
-        ...
-    dog_corgi/
-        ...
+```text
+data/images/
+    airplane/
+        0001.jpg
+    dog/
+        0001.jpg
 ```
 
-Good small-sample candidates:
-- **Oxford Flowers 102** — `torchvision.datasets.Flowers102` (export the split into `ImageFolder` layout), or download the raw archive.
-- **Stanford Dogs** — 120 classes, natural class conditioning.
-- **A 10-class ImageNet subset** — pick 10 classes from ImageNet-1k and copy ~100–500 images each.
-
-For a smoke test, as few as 10 classes × 50 images each is enough to see the loop converge and produce non-trivial samples within an hour on a single A100.
+The existing local dataset was moved here from `JIT/data/`. Dataset class names are preserved. Set `data_root`, `num_classes_to_use`, and `max_per_class` in the configuration to select your data.
 
 ## Run
 
-**Sanity check** (small model, 10 classes, 50 imgs each, 20 epochs — should finish in ~30 min on a single modern GPU):
+Run from the repository root:
 
 ```bash
-python train.py --preset small \
-    --data_root ./data/my_small_imagenet \
-    --num_classes_to_use 10 --max_per_class 50 \
-    --epochs 20 --batch_size 32
+python -m jit.inspect_data
+python -m jit.train
+python -m jit.sample
 ```
 
-**Full JiT-B/16** (131M params, batch 256, 200 epochs):
+CUDA, Apple Silicon MPS, or CPU is selected automatically. Choose `ACTIVE = SMALL` for the smaller architecture; edit its batch size and epoch count for your machine. `ACTIVE = JIT_B16` retains the existing working configuration, including its six-layer testing override.
 
-```bash
-python train.py --preset jit_b16 \
-    --data_root ./data/my_small_imagenet \
-    --epochs 200 --batch_size 256
-```
+Training writes sample grids to `results/image_transformer/samples/epoch_XXXX.png` and checkpoints to `results/image_transformer/checkpoints/epoch_XXXX.pt`. Inspection saves class figures to `results/data_inspection/`.
 
-Samples are written to `./runs/jit_b16/samples/epoch_XXXX.png` every `sample_every_epochs`. Checkpoints to `./runs/jit_b16/ckpts/`.
-
-**Generate from a checkpoint:**
-
-```bash
-python sample.py --ckpt ./runs/jit_b16/ckpts/ep_0200.pt \
-    --n 16 --cfg 2.0 --steps 50
-```
+To generate from a checkpoint, set `ckpt_path` in `jit/config.py` to an existing file. Adjust `sample_n`, `sample_classes`, `sample_out`, `sample_seed`, `cfg_scale`, and `num_sampling_steps`, then run `python -m jit.sample`. The default standalone sample path is `results/image_transformer/samples/sample_grid.png`.
 
 ## Verifying the architecture works
 
