@@ -4,6 +4,8 @@ Each experiment writes to its own folder. Generated artifacts are ignored by Git
 
 | Folder | Contents |
 | --- | --- |
+| `standalone_spiral/<run_label_timestamp>/` | Self-contained spiral notebook runs |
+| `standalone_gaussian_noise/<run_label_timestamp>/` | Self-contained normal/Gaussian-mixture notebook runs |
 | `spiral_baseline/` | 1.5-turn spiral, 5,000 points per batch item |
 | `spiral_extended/` | 2.5-turn spiral, 10,000 points per batch item |
 | `dimension_sweep/` | Seven dimensions, three targets, five seeds |
