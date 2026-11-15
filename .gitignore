@@ -1,0 +1,59 @@
+# macOS and editors
+.DS_Store
+._*
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Python caches, build artifacts, and test reports
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# Local environments and secrets (keep environment.yml tracked)
+.venv/
+venv/
+env/
+.conda/
+.env
+.env.*
+!.env.example
+
+# Datasets and downloaded archives
+data/
+datasets/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+
+# Training artifacts and generated plots
+runs/
+outputs/
+eda_outputs/
+checkpoints/
+ckpts/
+logs/
+wandb/
+*.log
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+sample_grid.png
+
+# Existing generated toy experiment figures
+/ToyExperiment/*.png
