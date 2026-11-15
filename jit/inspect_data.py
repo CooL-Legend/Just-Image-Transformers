@@ -1,9 +1,9 @@
 """
-Quick EDA for JIT/imagenet-10/: per-class image counts, raw H x W x C, and a
+Quick EDA for data/images/: per-class image counts, raw H x W x C, and a
 2x5 grid of 10 random samples per class.
 
 Run from the project root:
-    python JIT/inspect_data.py
+    python -m jit.inspect_data
 """
 from collections import Counter
 from pathlib import Path
@@ -12,7 +12,9 @@ import random
 import matplotlib.pyplot as plt
 from PIL import Image
 
-# Same set as JIT/data.py:41, applied case-insensitively.
+from .config import ACTIVE as cfg, PROJECT_ROOT
+
+# Same image extensions as jit.data, applied case-insensitively.
 EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 SAMPLES_PER_CLASS = 10
 GRID_ROWS, GRID_COLS = 2, 5
@@ -27,10 +29,9 @@ def channels_for(mode: str) -> int:
 
 
 def main() -> None:
-    here = Path(__file__).resolve().parent
-    data_root = here / "imagenet-10"
-    out_dir = here / "eda_outputs"
-    out_dir.mkdir(exist_ok=True)
+    data_root = Path(cfg.data_root)
+    out_dir = PROJECT_ROOT / "results" / "data_inspection"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     rng = random.Random(SEED)
 
@@ -47,6 +48,10 @@ def main() -> None:
                 w, h = img.size
                 c = channels_for(img.mode)
             dim_counter[(h, w, c)] += 1
+
+        if not paths:
+            print(f"=== {cdir.name}: no images; skipping ===")
+            continue
 
         unique_dims = len(dim_counter)
         most_common_dim, most_common_n = dim_counter.most_common(1)[0]
@@ -81,9 +86,10 @@ def main() -> None:
             ax.axis("off")
 
         fig.tight_layout()
-        fig.savefig(out_dir / f"{cdir.name}.png", dpi=120)
+        fig.savefig(out_dir / f"{cdir.name.lower().replace(' ', '_')}.png", dpi=120)
 
     plt.show()
+    plt.close("all")
 
 
 if __name__ == "__main__":

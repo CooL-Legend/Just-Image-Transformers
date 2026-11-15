@@ -55,5 +55,7 @@ wandb/
 *.safetensors
 sample_grid.png
 
-# Existing generated toy experiment figures
-/ToyExperiment/*.png
+# Named experiment folders and retained source archives
+/results/*
+!/results/README.md
+/archives/

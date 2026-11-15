@@ -1,7 +1,7 @@
 """
 JiT training script. All knobs live in config.py — edit `ACTIVE` (and any
 fields on the active preset) and run:
-    python train.py
+    python -m jit.train
 """
 import math
 import time
@@ -11,10 +11,11 @@ import torch
 from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
-from config import ACTIVE as cfg
-from data import SmallImageFolder, denormalize
-from diffusion import EMA, euler_sample, training_loss
-from model import JiT, count_params
+from .config import ACTIVE as cfg
+from .data import SmallImageFolder, denormalize
+from .diffusion import EMA, euler_sample, training_loss
+from .model import JiT, count_params
+from .runtime import get_device
 
 
 def get_lr(step: int, warmup_steps: int, base_lr: float) -> float:
@@ -26,9 +27,9 @@ def get_lr(step: int, warmup_steps: int, base_lr: float) -> float:
 def main():
     out_dir = Path(cfg.out_dir)
     (out_dir / "samples").mkdir(parents=True, exist_ok=True)
-    (out_dir / "ckpts").mkdir(parents=True, exist_ok=True)
+    (out_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(get_device())
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
 
     # --- data ---
@@ -46,7 +47,7 @@ def main():
         batch_size=cfg.batch_size,
         shuffle=True,
         num_workers=cfg.num_workers,
-        pin_memory=True,
+        pin_memory=device.type == "cuda",
         drop_last=True,
         persistent_workers=cfg.num_workers > 0,
     )
@@ -170,7 +171,7 @@ def main():
                 "step": global_step,
                 "cfg": cfg.__dict__,
                 "classes": ds.classes,
-            }, out_dir / "ckpts" / f"ep_{epoch+1:04d}.pt")
+            }, out_dir / "checkpoints" / f"epoch_{epoch+1:04d}.pt")
 
         print(f"[epoch {epoch+1}] done in {time.time()-t0:.1f}s")
 

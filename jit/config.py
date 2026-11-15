@@ -5,8 +5,12 @@ Full JiT-B/16
   depth=12, hidden=768, heads=12, patch=16, bottleneck=128, dropout=0.
 
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass
@@ -50,8 +54,8 @@ class Config:
     cfg_scale: float = 2.0             # How much to adhere to the text prompt (Lower -> creativity / Higher -> Strictness)
 
     # # ---- io ----
-    data_root: str = "./data"
-    out_dir: str = "./runs/jit_b16"
+    data_root: str = str(PROJECT_ROOT / "data" / "images")
+    out_dir: str = str(PROJECT_ROOT / "results" / "image_transformer")
     max_per_class: int = 50          # Maximum number of samples per class to use
     num_classes_to_use: int = 10     # Max number of classes to user
 
@@ -61,10 +65,10 @@ class Config:
     resume_from: Optional[str] = None     # path to a checkpoint to resume training from
 
     # ---- sample.py runtime knobs ----
-    ckpt_path: str = "./runs/jit_b16/ckpts/ep_0050.pt"
+    ckpt_path: str = str(PROJECT_ROOT / "results" / "image_transformer" / "checkpoints" / "epoch_0050.pt")
     sample_n: int = 10
     sample_classes: Optional[list] = None  # explicit class indices; None = arange(sample_n)
-    sample_out: str = "./sample_grid.png"
+    sample_out: str = str(PROJECT_ROOT / "results" / "image_transformer" / "samples" / "sample_grid.png")
     sample_seed: int = 0
 
     @property
