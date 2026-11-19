@@ -11,55 +11,41 @@ python -m ipykernel install --user --name torch-mps --display-name "Python (torc
 jupyter lab
 ```
 
-Select **Python (torch-mps)** in Jupyter. Package-based notebooks import the local Python modules and can be opened from the repository root or their own folder. The two standalone notebooks contain their own implementations and can be copied elsewhere. Device selection prefers CUDA, then Apple Silicon MPS, then CPU. Training starts only when you run a training cell or command.
+Select **Python (torch-mps)** in Jupyter. Open the notebook from the repository root or its own folder. Device selection prefers CUDA, then Apple Silicon MPS, then CPU.
 
-## Repository layout
+## Toy experiment
 
-```text
-jit/                       Image transformer, diffusion, data, train/sample scripts
-toy_experiments/           Shared spiral models, losses, samplers, metrics, and sweeps
-  legacy/                  Original pointwise and batched algorithms
-notebooks/                 Clean experiment configuration and analysis notebooks
-  archive/                 Early spiral experiments, retained for comparison
-  standalone/              Self-contained, editable spiral and Gaussian notebooks
-data/images/               Local ImageFolder dataset (ignored by Git)
-results/<experiment_name>/ Saved models, samples, histories, metrics, and figures
-archives/                  Original source ZIP archive (ignored by Git)
-tests/                     Reduced numerical and notebook smoke checks
-environment.yml            Export of the torch-mps Conda environment
+Open the [toy experiment notebook](notebooks/toy_experiment.ipynb), choose a preset, and run the cells in order. The default starts three models at each of two dimensions for 200 optimizer updates. The notebook previews the training distribution, runs or resumes training, compares generated samples, and reloads saved weights for fresh samples.
+
+| Preset | Experiment |
+| --- | --- |
+| `quick_spiral` | 1.5-turn spiral at D = 2 and 16, one seed |
+| `spiral_baseline` | Original package baseline, 1.5 turns and 5,000 points per batch item at D = 16 |
+| `spiral_extended` | Original extended spiral, 2.5 turns and 10,000 points per batch item at D = 16 |
+| `figure_2` | Spiral at D = 2, 8, 16, 512, one seed |
+| `dimension_sweep` | Spiral at D = 2, 4, 8, 16, 128, 256, 512, five seeds |
+| `normal` | Independent Gaussian coordinates with configurable means and standard deviations |
+| `ring_mixture` | Isotropic Gaussian components arranged on a circle, eight by default |
+
+The notebook and Python callers use the same sweep runner.
+
+```python
+from toy_experiments.config import experiment_preset
+from toy_experiments.sweep import run_sweep
+
+config = experiment_preset("quick_spiral")
+output = run_sweep(config)
 ```
 
-## Notebooks
+### What matches the JiT toy experiment?
 
-### Standalone notebooks
+The spiral experiment embeds unnormalized 2D points with a fixed random matrix whose columns are orthonormal. Each prediction target has its own five-layer ReLU MLP with width 256. It receives the noisy point and time, and predicts in the ambient dimension. All three outputs are converted to velocity and scored against the same target, `x − ε`. The notebook projects generated samples back to 2D for inspection. The `figure_2` preset uses all four published dimensions. Spiral geometry, training budget, time distribution, denominator floor, and the sampler's start at `t = 0.001` are local settings. [JiT §3.3 and Figure 2](https://arxiv.org/html/2511.13720v2#S3.SS3) · [Author clarification on data scale](https://github.com/LTH14/JiT/issues/9#issuecomment-3552759869)
 
-- [Spiral](notebooks/standalone/spiral.ipynb): editable noisy spiral, projection, model, loss, optimizer, and sampler.
-- [Gaussian noise](notebooks/standalone/gaussian_noise.ipynb): standard normal target data, with a selectable ring-shaped Gaussian mixture.
-
-Both include all code inline, inspection plots, mathematical and gradient checks, training, quality metrics, and reloading saved models for fresh sampling. They require no repository imports or datasets and work as individual files in Jupyter or Colab. Edit the numbered sections and run the following checks. Defaults use 500 updates and modest batches for exploration; increase the settings to study convergence.
-
-Each execution of the run-folder cell creates a timestamped folder under `<working_directory>/results/standalone_<experiment>/`. Models, generated points, settings, loss histories, metrics, and figures are saved there. Training restarts when rerun; saved model weights can be reloaded independently for sampling.
-
-### Package-based notebooks
-
-| Notebook | Experiment | Previous name |
-| --- | --- | --- |
-| [spiral_baseline](notebooks/spiral_baseline.ipynb) | Corrected 1.5-turn spiral, 5,000 points | `toy_experiment_revised` |
-| [spiral_extended](notebooks/spiral_extended.ipynb) | 2.5-turn spiral, 10,000 points | `toy_experiment_improved` |
-| [dimension_sweep](notebooks/dimension_sweep.ipynb) | Seven dimensions and five seeds, with resumable checkpoints | `toy_experiment_colab_sweep` |
-| [gaussian_mixture](notebooks/gaussian_mixture.ipynb) | Original eight-component Gaussian mixture | `toy_experiment_gaussian` |
-| [pointwise_spiral](notebooks/archive/pointwise_spiral.ipynb) | Original pointwise baseline | `toy_experiment` |
-| [batched_spiral](notebooks/archive/batched_spiral.ipynb) | Original batched baseline | `toy_experiment_v2` |
-
-The six package-based notebooks have local imports, one configuration cell, a training cell, and result displays. Full scientific defaults are retained; reduce the batch/point counts and optimizer steps explicitly for a quick run. Google Colab instructions are optional at the end of each notebook; use the same package from a full repository checkout. No automatic Drive mount or package installation runs locally.
-
-The current spiral notebooks share the corrected velocity loss, paired random streams, endpoint-safe Heun sampler, and distribution metrics. Historical notebooks retain their original equations and clipping rules. Their results should be interpreted as separate experiment variants.
+In the saved extended-spiral run at D = 16 (seed 42), clean-point and velocity prediction gave projected sliced Wasserstein distances of 0.0515 and 0.0507. Their off-plane RMS errors were 0.0116 and 0.269. Noise prediction gave 0.322 and 0.519, respectively. These measurements are in the local `results/spiral_extended/quality.csv`. The recorded D = 512 run used the Gaussian mixture. Reproducing the high-dimensional spiral result still requires a trained spiral comparison at that dimension.
 
 ## Results
 
-Every run has a named `results/` folder. Current spiral runs save per-seed/per-dimension checkpoints, model weights, generated samples, CSV reports, and figures. They resume interrupted work and skip completed groups. Use a new output folder when changing scientific settings or device type. Historical runs export every completed model and restart training when rerun.
-
-Existing PNGs were preserved and renamed. Their path mapping is in [results/README.md](results/README.md); figures with unknown provenance are grouped in `results/legacy_toy_figures/`. The original ZIP is retained at `archives/toy_experiment.zip`. Generated artifacts and local datasets stay out of Git.
+Each preset writes settings, per-seed/per-dimension checkpoints, model weights, samples, CSV reports, and figures to its own directory under `results/`. Rerunning a preset skips completed groups. Use a fresh output directory when changing the data, training settings, or training device type. The notebook's final cell can also load earlier standalone `model.pt` files directly. Historical output locations and the original figure mapping are in the [results index](results/README.md).
 
 ## Image transformer
 
@@ -80,6 +66,4 @@ conda activate torch-mps
 python -m pytest -q
 ```
 
-Checks use tiny CPU batches and temporary result folders. They cover grouped versus sequential gradients and updates, uneven microbatches, exact checkpoint resume, corruption recovery, all sweep dimensions, notebook execution, and a small image-model training/sampling run. They do not run the full training experiments.
-
-Standalone checks execute copied notebooks in isolated directories without repository imports, including both Gaussian modes, model reloading, and the close/full-extent plot views.
+Tests use temporary output folders. They exercise all three toy distributions, prediction identities, grouped and sequential updates, checkpoint recovery, model reloading, notebook execution, and a small image-model run. The short training checks establish numerical and workflow correctness. Sample quality requires a trained comparison.

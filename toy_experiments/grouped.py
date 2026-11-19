@@ -216,5 +216,6 @@ def finish_group(trainer):
                              off_plane_RMS=off_plane_rms(ambient, trainer.P), real_vs_real_W1=baseline))
             del model
     return dict(version=1, signature=signature(config), D=trainer.D, seed=trainer.seed,
-                step=trainer.step, records=records, settings=scientific_settings(config),
+                step=trainer.step, records=records, projection=trainer.P.detach().cpu(),
+                settings=scientific_settings(config),
                 hardware=hardware_info(config), plan=dict(trainer.plan))

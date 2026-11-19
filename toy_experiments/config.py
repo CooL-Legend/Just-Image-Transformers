@@ -26,7 +26,7 @@ beta1, beta2 = 0.9, 0.95
 
 @dataclass(frozen=True)
 class SweepConfig:
-    """Scientific and execution settings for a named spiral experiment."""
+    """Scientific and execution settings for a toy experiment."""
 
     dimensions: tuple = tuple(D_LIST)
     seeds: tuple = tuple(SEEDS)
@@ -47,6 +47,33 @@ class SweepConfig:
     benchmark_repeats: int = 3
     try_compile: bool = False
     prefer_fused_adam: bool = False
+    distribution: str = "spiral"
+    radius: float = 2.0
+    noise_std: float = 0.01
+    mean: tuple = (0.0, 0.0)
+    std: tuple = (1.0, 1.0)
+    components: int = 8
+    component_std: float = 0.12
+
+
+def experiment_preset(name="quick_spiral"):
+    """Return an editable SweepConfig, with a distinct results folder for each preset."""
+    quick = dict(dimensions=(2, 16), seeds=(SEED,), steps=200, batch_size=1,
+                 num_points=512, log_every=25, checkpoint_every=50,
+                 benchmark_warmup=1, benchmark_steps=2, benchmark_repeats=1)
+    presets = {
+        "quick_spiral": quick,
+        "spiral_baseline": dict(dimensions=(16,), seeds=(SEED,)),
+        "spiral_extended": dict(dimensions=(16,), seeds=(SEED,), num_points=10000,
+                                turns=2.5, spiral_sign=1.0),
+        "figure_2": dict(dimensions=(2, 8, 16, 512), seeds=(SEED,)),
+        "dimension_sweep": {},
+        "normal": dict(quick, distribution="normal"),
+        "ring_mixture": dict(quick, distribution="mixture"),
+    }
+    if name not in presets:
+        raise ValueError(f"Unknown preset {name!r}. Choose from {', '.join(presets)}.")
+    return SweepConfig(output_dir=str(PROJECT_ROOT / "results" / name), **presets[name])
 
 
 def validate_config(config):
@@ -64,8 +91,22 @@ def validate_config(config):
             raise ValueError(f"Invalid {name}")
     if not math.isfinite(config.lr) or config.lr <= 0 or config.weight_decay < 0:
         raise ValueError("Invalid optimizer settings")
-    if not math.isfinite(config.turns) or config.turns <= 0 or config.spiral_sign not in (-1.0, 1.0):
-        raise ValueError("Invalid spiral settings")
+    if config.distribution not in ("spiral", "normal", "mixture"):
+        raise ValueError("distribution must be spiral, normal, or mixture")
+    if config.distribution in ("spiral", "mixture") and not (0 < config.radius < math.inf):
+        raise ValueError("radius must be positive and finite")
+    if config.distribution == "spiral":
+        if not (0 < config.turns < math.inf and 0 <= config.noise_std < math.inf
+                and config.spiral_sign in (-1.0, 1.0)):
+            raise ValueError("Invalid spiral settings")
+    elif config.distribution == "normal":
+        if (len(config.mean) != 2 or len(config.std) != 2
+                or not all(math.isfinite(value) for value in config.mean)
+                or not all(0 < value < math.inf for value in config.std)):
+            raise ValueError("Use two finite means and two positive finite standard deviations")
+    elif (type(config.components) is not int or config.components < 1
+          or not (0 < config.component_std < math.inf)):
+        raise ValueError("Use a positive component count and positive finite component_std")
     kind = config.device.split(":")[0]
     if kind not in ("cpu", "cuda", "mps"):
         raise ValueError("device must be cpu, mps, or cuda[:index]")
@@ -82,7 +123,17 @@ def apply_config(config):
 
 
 def scientific_settings(config):
-    return dict(version=2, turns=config.turns, spiral_sign=config.spiral_sign, model="5-linear-relu-width256", projection_seed=42,
+    # The original v2 spiral manifests omitted the fixed radius and noise level.
+    if config.distribution == "spiral":
+        data = dict(version=2, turns=config.turns, spiral_sign=config.spiral_sign)
+        if (config.radius, config.noise_std) != (2.0, 0.01):
+            data.update(version=3, distribution="spiral", radius=config.radius, noise_std=config.noise_std)
+    elif config.distribution == "normal":
+        data = dict(version=3, distribution="normal", mean=config.mean, std=config.std)
+    else:
+        data = dict(version=3, distribution="mixture", components=config.components,
+                    radius=config.radius, component_std=config.component_std)
+    return dict(**data, model="5-linear-relu-width256", projection_seed=42,
                 dimensions_intrinsic=2, dtype="float32-ieee", prediction_types=PRED_TYPES,
                 steps=config.steps, num_points=config.num_points, batch_size=config.batch_size,
                 lr=config.lr, weight_decay=config.weight_decay, betas=[0.9, 0.95],

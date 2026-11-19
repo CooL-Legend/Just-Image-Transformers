@@ -15,20 +15,22 @@ def _point_timesteps(t, z):
         return t
     raise ValueError("t must have shape (B,) or (B, N), matching z")
 
-# 5-linear-layer MLP (four hidden layers) with ReLU activations, input dimension D+1 (to incorporate time t), and output dimension D.)
-# Hidden width is 256; each model predicts in its ambient dimension D.
+
 class Model(nn.Module):
-    def __init__(self,D: int, hidden_dim: int = 256):
+    """The default toy MLP. Older saved models carry their own layer settings."""
+
+    def __init__(self, D: int, hidden_dim: int = 256, hidden_layers: int = 4, activation="relu"):
         super().__init__()
         self.D = D
         self.hidden_dim = hidden_dim
-        self.net = nn.Sequential(
-            nn.Linear(D + 1, hidden_dim), nn.ReLU(), # To incorporate time t, we concatenate it to the input x, hence D+1
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, D), # Output --> D dimensional data (what we map back)
-        )
+        activation_type = {"relu": nn.ReLU, "gelu": nn.GELU, "silu": nn.SiLU}[activation]
+        layers = []
+        width = D + 1
+        for _ in range(hidden_layers):
+            layers.extend((nn.Linear(width, hidden_dim), activation_type()))
+            width = hidden_dim
+        layers.append(nn.Linear(width, D))
+        self.net = nn.Sequential(*layers)
 
     def forward(self, z, t):
         # z: (B, N, D); t: (B,) or (B, N).

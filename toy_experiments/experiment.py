@@ -1,4 +1,4 @@
-"""Single-model reference runner, shared by notebooks and grouped parity checks."""
+"""Independent single-model reference for checking the grouped trainer."""
 
 import torch
 
@@ -19,7 +19,7 @@ def run_experiment(D: int, d: int, pred_type: str = "x-pred", steps: int = 5000,
     if steps < 1 or log_every < 1:
         raise ValueError("steps and log_every must be positive")
     if d != 2:
-        raise NotImplementedError("The preserved spiral generator supports only d=2")
+        raise NotImplementedError("The toy data generators support only d=2")
     if pred_type not in ("x-pred", "eps-pred", "v-pred"):
         raise ValueError("Unknown pred_type")
     list(_batch_slices(config.batch_size, microbatch_size))  # Validate before allocating batches.

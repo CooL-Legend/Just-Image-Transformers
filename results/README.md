@@ -1,21 +1,16 @@
 # Experiment results
 
-Each experiment writes to its own folder. Generated artifacts are ignored by Git; this index is tracked.
+The [toy experiment notebook](../notebooks/toy_experiment.ipynb) writes to `results/<preset>/` by default. Each run contains `experiment.json`, CSV reports, `figures/`, and one group under `seed_<seed>/dimension_<D>/` for each completed dimension and seed. A group's `result.pt` holds all three trained models. Reloading weights saves fresh draws and a scatter plot under that model's `resampling/` directory.
 
 | Folder | Contents |
 | --- | --- |
-| `standalone_spiral/<run_label_timestamp>/` | Self-contained spiral notebook runs |
-| `standalone_gaussian_noise/<run_label_timestamp>/` | Self-contained normal/Gaussian-mixture notebook runs |
-| `spiral_baseline/` | 1.5-turn spiral, 5,000 points per batch item |
-| `spiral_extended/` | 2.5-turn spiral, 10,000 points per batch item |
-| `dimension_sweep/` | Seven dimensions, three targets, five seeds |
-| `gaussian_mixture/` | Historical Gaussian mixture experiment |
-| `image_transformer/` | Image training checkpoints and samples |
-| `data_inspection/` | Per-class dataset inspection figures |
-| `legacy_toy_figures/` | Original figures with unknown run provenance |
-| `legacy_pointwise/`, `legacy_batched/` | Reproductions of the early algorithms |
+| `quick_spiral/`, `normal/`, `ring_mixture/` | Short runs on the selected target |
+| `figure_2/` | Spiral comparison at the four published dimensions |
+| `spiral_baseline/`, `spiral_extended/` | Original package spiral settings and compatible checkpoints |
+| `dimension_sweep/` | Seven dimensions, three predictions, five seeds |
+| `image_transformer/`, `data_inspection/` | Image training checkpoints, samples, and per-class figures |
 
-Use a new folder name when changing scientific settings. A sweep folder holds `experiment.json`, per-seed/per-dimension checkpoints and model results, CSV reports, and `figures/`.
+Historical pointwise and batched outputs used `legacy_pointwise/`, `legacy_batched/`, and `gaussian_mixture/`. Standalone runs used `results/standalone_<experiment>/<run_label_timestamp>/` relative to the notebook's working directory. The saved standalone Gaussian mixture run in this checkout lives under `notebooks/standalone/results/`. Choose its individual `model.pt` in the notebook to resample it. Original figures with unknown provenance are grouped under `results/legacy_toy_figures/`. The original ZIP is at `archives/toy_experiment.zip`.
 
 ## Existing file migration
 

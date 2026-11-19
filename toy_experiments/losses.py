@@ -12,12 +12,12 @@ def sample_t(batch_size: int, mu: float = -0.8, sigma: float = 0.8, device: str 
     return torch.sigmoid(s)
 
 
-def _prediction_to_velocity(out, z, t, pred_type):
+def _prediction_to_velocity(out, z, t, pred_type, denominator_eps=eps):
     t_points = _point_timesteps(t, z)[..., None]
     if pred_type == "x-pred":
-        return (out - z) / (1 - t_points).clamp_min(eps)
+        return (out - z) / (1 - t_points).clamp_min(denominator_eps)
     if pred_type == "eps-pred":
-        return (z - out) / t_points.clamp_min(eps)
+        return (z - out) / t_points.clamp_min(denominator_eps)
     if pred_type == "v-pred":
         return out
     raise ValueError("pred_type must be one of {'x-pred','eps-pred','v-pred'}")
