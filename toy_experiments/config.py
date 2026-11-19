@@ -54,6 +54,7 @@ class SweepConfig:
     std: tuple = (1.0, 1.0)
     components: int = 8
     component_std: float = 0.12
+    harmonics: int = 8
 
 
 def experiment_preset(name="quick_spiral"):
@@ -91,8 +92,13 @@ def validate_config(config):
             raise ValueError(f"Invalid {name}")
     if not math.isfinite(config.lr) or config.lr <= 0 or config.weight_decay < 0:
         raise ValueError("Invalid optimizer settings")
-    if config.distribution not in ("spiral", "normal", "mixture"):
-        raise ValueError("distribution must be spiral, normal, or mixture")
+    if config.distribution not in ("spiral", "normal", "mixture", "fourier"):
+        raise ValueError("distribution must be spiral, normal, mixture, or fourier")
+    if config.distribution == "fourier":
+        if type(config.harmonics) is not int or config.harmonics < 1:
+            raise ValueError("harmonics must be a positive integer")
+        if any(D < 2 * config.harmonics for D in config.dimensions):
+            raise ValueError("Fourier embeddings require D >= 2*harmonics")
     if config.distribution in ("spiral", "mixture") and not (0 < config.radius < math.inf):
         raise ValueError("radius must be positive and finite")
     if config.distribution == "spiral":
@@ -104,7 +110,7 @@ def validate_config(config):
                 or not all(math.isfinite(value) for value in config.mean)
                 or not all(0 < value < math.inf for value in config.std)):
             raise ValueError("Use two finite means and two positive finite standard deviations")
-    elif (type(config.components) is not int or config.components < 1
+    elif config.distribution == "mixture" and (type(config.components) is not int or config.components < 1
           or not (0 < config.component_std < math.inf)):
         raise ValueError("Use a positive component count and positive finite component_std")
     kind = config.device.split(":")[0]
@@ -130,11 +136,14 @@ def scientific_settings(config):
             data.update(version=3, distribution="spiral", radius=config.radius, noise_std=config.noise_std)
     elif config.distribution == "normal":
         data = dict(version=3, distribution="normal", mean=config.mean, std=config.std)
+    elif config.distribution == "fourier":
+        data = dict(version=4, distribution="fourier", harmonics=config.harmonics,
+                    dimensions_linear=2 * config.harmonics, normalization="1/sqrt(K)")
     else:
         data = dict(version=3, distribution="mixture", components=config.components,
                     radius=config.radius, component_std=config.component_std)
     return dict(**data, model="5-linear-relu-width256", projection_seed=42,
-                dimensions_intrinsic=2, dtype="float32-ieee", prediction_types=PRED_TYPES,
+                dimensions_intrinsic=1 if config.distribution == "fourier" else 2, dtype="float32-ieee", prediction_types=PRED_TYPES,
                 steps=config.steps, num_points=config.num_points, batch_size=config.batch_size,
                 lr=config.lr, weight_decay=config.weight_decay, betas=[0.9, 0.95],
                 denominator_eps=1e-5, grad_clip=False, sampling_steps=config.sampling_steps,
@@ -151,3 +160,7 @@ def hardware_info(config):
         info.update(gpu=props.name, gpu_memory_bytes=props.total_memory,
                     capability=list(torch.cuda.get_device_capability(config.device)))
     return info
+
+
+def quality_metric(config):
+    return "sliced_W1_features" if config.distribution == "fourier" else "sliced_W1_2d"

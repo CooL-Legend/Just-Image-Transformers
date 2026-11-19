@@ -98,4 +98,6 @@ def resample_saved(path, prediction, *, seed, num_points, num_steps, device="cpu
     ambient = sample_heun(model.to(device), D, num_steps, prediction, device, t_start,
                           generator=torch.Generator(device="cpu").manual_seed(seed),
                           num_points=num_points, denominator_eps=denominator_eps).cpu()
-    return dict(samples_D=ambient, samples_2d=project_back_to_2d(ambient, projection))
+    coordinates = project_back_to_2d(ambient, projection)
+    key = "samples_features" if settings.get("distribution") == "fourier" else "samples_2d"
+    return dict(samples_D=ambient, **{key: coordinates})

@@ -27,7 +27,7 @@ def test_toy_notebook(preset, tmp_path, monkeypatch):
         source = cell.source
         settings_cell = "experiment-settings" in cell.metadata.get("tags", [])
         if settings_cell:
-            source = source.replace('PRESET = "quick_spiral"', f"PRESET = {preset!r}")
+            source = source.replace('PRESET = "custom_spiral"', f"PRESET = {preset!r}")
         tree = ast.parse(source)
         assert not any(isinstance(node, (ast.FunctionDef, ast.ClassDef)) for node in ast.walk(tree))
         exec(compile(tree, f"{NOTEBOOK.name}/{cell.id}", "exec"), namespace)

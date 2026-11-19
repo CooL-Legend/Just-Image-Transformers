@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 from torch.func import functional_call, stack_module_state
 
-from .config import PRED_TYPES, SEED, apply_config, hardware_info, scientific_settings, signature
+from .config import quality_metric, PRED_TYPES, SEED, apply_config, hardware_info, scientific_settings, signature
 from .data import make_projection, sample_observations, sample_underlying_data
 from .losses import _prediction_to_velocity, sample_t
 from .metrics import off_plane_rms, sliced_wasserstein_1
@@ -67,7 +67,8 @@ class GroupTrainer:
         self.histories = {p: {"train": [], "val": []} for p in PRED_TYPES}
         list(_batch_slices(config.batch_size, self.plan["microbatch"]))
         seed_all(seed)
-        self.P = make_projection(D, 2, device=config.device)
+        self.P = make_projection(D, 2 * config.harmonics if config.distribution == "fourier" else 2,
+                                 device=config.device)
         # One initialization, then exact copies: matches reseeding each original run.
         template = Model(D, hidden_dim=256).to(config.device, dtype=torch.float32)
         models = [copy.deepcopy(template) for _ in PRED_TYPES]
@@ -210,10 +211,11 @@ def finish_group(trainer):
                     pred_type=pred, device=config.device, initial_noise=initial, num_points=config.num_points).cpu()
             projected = project_back_to_2d(ambient, trainer.P.cpu())
             records[pred] = dict(seed=trainer.seed, D=trainer.D, prediction=pred,
-                step=trainer.step, samples_2d=projected, samples_D=ambient,
+                step=trainer.step, **({"samples_features": projected} if config.distribution == "fourier"
+                                      else {"samples_2d": projected}), samples_D=ambient,
                 model_state_dict=cpu_tree(model.state_dict()), histories=copy.deepcopy(trainer.histories[pred]),
-                metrics=dict(sliced_W1_2d=sliced_wasserstein_1(projected, true),
-                             off_plane_RMS=off_plane_rms(ambient, trainer.P), real_vs_real_W1=baseline))
+                metrics={quality_metric(config): sliced_wasserstein_1(projected, true),
+                         "off_plane_RMS": off_plane_rms(ambient, trainer.P), "real_vs_real_W1": baseline})
             del model
     return dict(version=1, signature=signature(config), D=trainer.D, seed=trainer.seed,
                 step=trainer.step, records=records, projection=trainer.P.detach().cpu(),

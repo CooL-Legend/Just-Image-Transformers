@@ -1,4 +1,4 @@
-"""Fixed orthogonal projections and synthetic 2D target distributions."""
+"""Fixed orthogonal projections and synthetic target distributions."""
 
 import math
 
@@ -19,10 +19,13 @@ def make_projection(D: int, d: int, device="cpu"):
 def sample_underlying_data(batch_size: int, d: int = 2, turns: float | None = None,
                            noise_std: float | None = None, device: str = "cpu", config=None,
                            *, generator=None):
-    """Draw unnormalized points of shape (batch_size, config.num_points, 2)."""
+    """Draw points with 2 coordinates, or 2*K coordinates for a Fourier curve."""
+    config = config or SweepConfig()
+    if config.distribution == "fourier":
+        u = 2 * math.pi * torch.rand(batch_size, config.num_points, device=device, generator=generator)
+        return fourier_features(u, config.harmonics)
     if d != 2:
         raise NotImplementedError(f"only d=2 is implemented, got d={d}")
-    config = config or SweepConfig()
     shape = (batch_size, config.num_points)
     if config.distribution == "normal":
         noise = torch.randn(*shape, 2, device=device, generator=generator)
@@ -50,3 +53,12 @@ def sample_underlying_data(batch_size: int, d: int = 2, turns: float | None = No
 def sample_observations(batch_size: int, P: torch.Tensor, device: str = "cpu", config=None):
     x = sample_underlying_data(batch_size, d=P.shape[1], device=device, config=config)
     return x, x @ P.to(device).T
+
+
+def fourier_features(u, K):
+    """Interleaved cosine/sine coordinates, with unit Euclidean norm."""
+    if type(K) is not int or K < 1:
+        raise ValueError("K must be a positive integer")
+    frequencies = torch.arange(1, K + 1, device=u.device, dtype=u.dtype)
+    angles = u[..., None] * frequencies
+    return torch.stack((angles.cos(), angles.sin()), dim=-1).flatten(start_dim=-2) / math.sqrt(K)
