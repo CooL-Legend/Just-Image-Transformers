@@ -55,6 +55,11 @@ class SweepConfig:
     components: int = 8
     component_std: float = 0.12
     harmonics: int = 8
+    intrinsic_dim: int = 2
+    swiss_roll_start_angle: float = 1.5 * math.pi
+    swiss_roll_inner_radius: float = 1.5 * math.pi
+    swiss_roll_radial_growth_per_turn: float = 2 * math.pi
+    swiss_roll_flat_range: tuple = (0.0, 21.0)
 
 
 def experiment_preset(name="quick_spiral"):
@@ -92,8 +97,8 @@ def validate_config(config):
             raise ValueError(f"Invalid {name}")
     if not math.isfinite(config.lr) or config.lr <= 0 or config.weight_decay < 0:
         raise ValueError("Invalid optimizer settings")
-    if config.distribution not in ("spiral", "normal", "mixture", "fourier"):
-        raise ValueError("distribution must be spiral, normal, mixture, or fourier")
+    if config.distribution not in ("spiral", "normal", "mixture", "fourier", "swiss_roll"):
+        raise ValueError("distribution must be spiral, normal, mixture, fourier, or swiss_roll")
     if config.distribution == "fourier":
         if type(config.harmonics) is not int or config.harmonics < 1:
             raise ValueError("harmonics must be a positive integer")
@@ -113,6 +118,19 @@ def validate_config(config):
     elif config.distribution == "mixture" and (type(config.components) is not int or config.components < 1
           or not (0 < config.component_std < math.inf)):
         raise ValueError("Use a positive component count and positive finite component_std")
+    elif config.distribution == "swiss_roll":
+        if type(config.intrinsic_dim) is not int or config.intrinsic_dim < 1:
+            raise ValueError("Swiss-roll intrinsic dimension d must be a positive integer")
+        if min(config.dimensions) < feature_dimension(config):
+            raise ValueError("Swiss-roll embeddings require D >= d + 1")
+        if not (0 < config.turns < math.inf and 0 <= config.noise_std < math.inf
+                and math.isfinite(config.swiss_roll_start_angle)
+                and 0 <= config.swiss_roll_inner_radius < math.inf
+                and 0 < config.swiss_roll_radial_growth_per_turn < math.inf):
+            raise ValueError("Invalid Swiss-roll geometry or noise settings")
+        bounds = config.swiss_roll_flat_range
+        if len(bounds) != 2 or not (-math.inf < bounds[0] < bounds[1] < math.inf):
+            raise ValueError("Use two increasing finite bounds for Swiss-roll flat coordinates")
     kind = config.device.split(":")[0]
     if kind not in ("cpu", "cuda", "mps"):
         raise ValueError("device must be cpu, mps, or cuda[:index]")
@@ -130,6 +148,7 @@ def apply_config(config):
 
 def scientific_settings(config):
     # The original v2 spiral manifests omitted the fixed radius and noise level.
+    intrinsic_dim = 2
     if config.distribution == "spiral":
         data = dict(version=2, turns=config.turns, spiral_sign=config.spiral_sign)
         if (config.radius, config.noise_std) != (2.0, 0.01):
@@ -137,13 +156,21 @@ def scientific_settings(config):
     elif config.distribution == "normal":
         data = dict(version=3, distribution="normal", mean=config.mean, std=config.std)
     elif config.distribution == "fourier":
+        intrinsic_dim = 1
         data = dict(version=4, distribution="fourier", harmonics=config.harmonics,
                     dimensions_linear=2 * config.harmonics, normalization="1/sqrt(K)")
+    elif config.distribution == "swiss_roll":
+        intrinsic_dim = config.intrinsic_dim
+        data = dict(version=5, distribution="swiss_roll", turns=config.turns,
+                    start_angle=config.swiss_roll_start_angle, inner_radius=config.swiss_roll_inner_radius,
+                    radial_growth_per_turn=config.swiss_roll_radial_growth_per_turn,
+                    flat_range=config.swiss_roll_flat_range, noise_std=config.noise_std,
+                    dimensions_linear=feature_dimension(config), projection_basis="nested")
     else:
         data = dict(version=3, distribution="mixture", components=config.components,
                     radius=config.radius, component_std=config.component_std)
     return dict(**data, model="5-linear-relu-width256", projection_seed=42,
-                dimensions_intrinsic=1 if config.distribution == "fourier" else 2, dtype="float32-ieee", prediction_types=PRED_TYPES,
+                dimensions_intrinsic=intrinsic_dim, dtype="float32-ieee", prediction_types=PRED_TYPES,
                 steps=config.steps, num_points=config.num_points, batch_size=config.batch_size,
                 lr=config.lr, weight_decay=config.weight_decay, betas=[0.9, 0.95],
                 denominator_eps=1e-5, grad_clip=False, sampling_steps=config.sampling_steps,
@@ -162,5 +189,17 @@ def hardware_info(config):
     return info
 
 
+def feature_dimension(config):
+    if config.distribution == "fourier":
+        return 2 * config.harmonics
+    if config.distribution == "swiss_roll":
+        return config.intrinsic_dim + 1
+    return 2
+
+
+def projected_samples_key(distribution):
+    return "samples_features" if distribution in ("fourier", "swiss_roll") else "samples_2d"
+
+
 def quality_metric(config):
-    return "sliced_W1_features" if config.distribution == "fourier" else "sliced_W1_2d"
+    return "sliced_W1_features" if projected_samples_key(config.distribution) == "samples_features" else "sliced_W1_2d"

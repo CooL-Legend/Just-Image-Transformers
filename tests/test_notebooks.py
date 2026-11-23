@@ -27,11 +27,12 @@ def test_toy_notebook(preset, tmp_path, monkeypatch):
         source = cell.source
         settings_cell = "experiment-settings" in cell.metadata.get("tags", [])
         if settings_cell:
-            source = source.replace('PRESET = "custom_spiral"', f"PRESET = {preset!r}")
+            source = source.replace('PRESET = "quick_spiral"', f"PRESET = {preset!r}", 1)
         tree = ast.parse(source)
         assert not any(isinstance(node, (ast.FunctionDef, ast.ClassDef)) for node in ast.walk(tree))
         exec(compile(tree, f"{NOTEBOOK.name}/{cell.id}", "exec"), namespace)
         if settings_cell:
+            assert namespace["PRESET"] == preset
             config = replace(namespace["CONFIG"], steps=1, batch_size=2, num_points=8,
                              log_every=1, device="cpu", output_dir=str(tmp_path),
                              sampling_steps=2, checkpoint_every=1, benchmark_warmup=0,

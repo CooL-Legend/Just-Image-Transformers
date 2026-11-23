@@ -19,14 +19,30 @@ def make_projection(D: int, d: int, device="cpu"):
 def sample_underlying_data(batch_size: int, d: int = 2, turns: float | None = None,
                            noise_std: float | None = None, device: str = "cpu", config=None,
                            *, generator=None):
-    """Draw points with 2 coordinates, or 2*K coordinates for a Fourier curve."""
+    """Draw target points in their feature coordinates, before embedding."""
     config = config or SweepConfig()
+    shape = (batch_size, config.num_points)
     if config.distribution == "fourier":
-        u = 2 * math.pi * torch.rand(batch_size, config.num_points, device=device, generator=generator)
+        u = 2 * math.pi * torch.rand(shape, device=device, generator=generator)
         return fourier_features(u, config.harmonics)
+    if config.distribution == "swiss_roll":
+        turns = config.turns if turns is None else turns
+        noise_std = config.noise_std if noise_std is None else noise_std
+        u = turns * torch.rand(shape, device=device, generator=generator)
+        low, high = config.swiss_roll_flat_range
+        v = low + (high - low) * torch.rand(
+            *shape, config.intrinsic_dim - 1, device=device, generator=generator
+        )
+        features = generalized_swiss_roll(
+            u, v, start_angle=config.swiss_roll_start_angle,
+            inner_radius=config.swiss_roll_inner_radius,
+            radial_growth_per_turn=config.swiss_roll_radial_growth_per_turn,
+        )
+        if noise_std > 0:
+            features += noise_std * torch.randn(features.shape, device=device, generator=generator)
+        return features
     if d != 2:
         raise NotImplementedError(f"only d=2 is implemented, got d={d}")
-    shape = (batch_size, config.num_points)
     if config.distribution == "normal":
         noise = torch.randn(*shape, 2, device=device, generator=generator)
         return noise * noise.new_tensor(config.std) + noise.new_tensor(config.mean)
@@ -62,3 +78,11 @@ def fourier_features(u, K):
     frequencies = torch.arange(1, K + 1, device=u.device, dtype=u.dtype)
     angles = u[..., None] * frequencies
     return torch.stack((angles.cos(), angles.sin()), dim=-1).flatten(start_dim=-2) / math.sqrt(K)
+
+
+def generalized_swiss_roll(u, v, *, start_angle, inner_radius, radial_growth_per_turn):
+    """Map roll positions (...,) and flat coordinates (..., d-1) into (..., d+1)."""
+    angle = start_angle + 2 * math.pi * u
+    radius = inner_radius + radial_growth_per_turn * u
+    rolled = radius[..., None] * torch.stack((angle.cos(), angle.sin()), dim=-1)
+    return torch.cat((rolled, v), dim=-1)

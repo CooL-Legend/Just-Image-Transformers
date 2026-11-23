@@ -2,7 +2,7 @@
 
 import torch
 
-from .config import T_START, eps
+from .config import T_START, eps, projected_samples_key
 from .data import make_projection
 from .losses import _prediction_to_velocity
 from .model import Model, _point_timesteps
@@ -99,5 +99,5 @@ def resample_saved(path, prediction, *, seed, num_points, num_steps, device="cpu
                           generator=torch.Generator(device="cpu").manual_seed(seed),
                           num_points=num_points, denominator_eps=denominator_eps).cpu()
     coordinates = project_back_to_2d(ambient, projection)
-    key = "samples_features" if settings.get("distribution") == "fourier" else "samples_2d"
+    key = projected_samples_key(settings.get("distribution"))
     return dict(samples_D=ambient, **{key: coordinates})
