@@ -2,6 +2,7 @@
 
 import copy
 import gc
+import hashlib
 import random
 from contextlib import contextmanager
 
@@ -31,6 +32,18 @@ def seed_all(seed=42):
         torch.cuda.manual_seed_all(seed)
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
+
+
+def stream_seed(base_seed: int, stream: str, *tags) -> int:
+    """Derive a deterministic 63-bit integer seed for an isolated RNG stream."""
+    payload = ":".join([str(int(base_seed)), stream, *(str(tag) for tag in tags)])
+    digest = hashlib.sha256(payload.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)
+
+
+def make_generator(seed: int, device: str = "cpu") -> torch.Generator:
+    """Create a torch.Generator on the requested device with an explicit seed."""
+    return torch.Generator(device=device).manual_seed(int(seed))
 
 def capture_rng():
     return {"python": random.getstate(), "numpy": np.random.get_state(),

@@ -1,4 +1,4 @@
-"""Run or resume a named dimension and seed sweep on a local or Colab device."""
+"""Run or resume a named dimension and seed sweep on a local or CUDA/MPS device."""
 
 import time
 from pathlib import Path
@@ -6,8 +6,16 @@ from pathlib import Path
 import torch
 
 from .calibration import benchmark_sweep
-from .checkpoints import atomic_json, load_artifact, load_results, prepare_output, save_artifact
-from .config import PRED_TYPES, apply_config, hardware_info
+from .checkpoints import (
+    atomic_json,
+    load_artifact,
+    load_milestone_results,
+    load_results,
+    prepare_output,
+    save_artifact,
+    save_milestone_artifact,
+)
+from .config import apply_config, hardware_info
 from .grouped import GroupTrainer, finish_group
 from .reporting import export_reports
 from .runtime import release_memory, synchronize
@@ -25,11 +33,25 @@ def next_memory_plan(plan):
         raise RuntimeError("Sequential FP32 at microbatch 1 still exceeds GPU memory. Resume on a larger GPU.")
     return updated
 
+
+def _group_metadata(config, seed, D, trainer, active_plan):
+    return dict(
+        seed=seed,
+        D=D,
+        elapsed_seconds=trainer.elapsed_seconds,
+        peak_gpu_mb=trainer.peak_gpu_mb,
+        mode=active_plan["mode"],
+        compiled=active_plan["compiled"],
+        microbatch=active_plan["microbatch"],
+        fused=active_plan["fused"],
+        device=hardware_info(config).get("gpu", config.device),
+    )
+
+
 def run_group(config, D, seed, plan):
     checkpoint = load_artifact(config, D, seed)
     active_plan = dict(plan)
     if checkpoint and checkpoint["hardware"] == hardware_info(config):
-        # Preserve a previously necessary memory fallback, while honoring a new no-compile choice.
         previous = checkpoint["plan"]
         active_plan["microbatch"] = min(active_plan["microbatch"], previous["microbatch"])
         if previous["mode"] == "sequential":
@@ -44,17 +66,31 @@ def run_group(config, D, seed, plan):
     prior_seconds = trainer.elapsed_seconds
     start = time.monotonic()
     updating = False
+    milestone_set = set(config.milestone_steps)
 
     def update_timing():
-        elapsed = time.monotonic() - start
-        trainer.elapsed_seconds = prior_seconds + elapsed
+        trainer.elapsed_seconds = prior_seconds + (time.monotonic() - start)
 
     def save_progress():
         update_timing()
-        save_artifact(config, trainer.checkpoint())
+        payload = trainer.checkpoint()
+        save_artifact(config, payload)
+        return payload
 
-    print(f"seed={seed}, D={D}: step {trainer.step}/{config.steps}; "
-          f"{active_plan['mode']}, microbatch={active_plan['microbatch']}, compile={active_plan['compiled']}")
+    def save_milestone_if_needed(ckpt_payload):
+        if trainer.step not in milestone_set:
+            return
+        save_milestone_artifact(config, ckpt_payload, trainer.step, kind="checkpoint")
+        if config.evaluate_milestones and trainer.step < config.steps:
+            milestone_payload = finish_group(trainer)
+            update_timing()
+            milestone_payload["group"] = _group_metadata(config, seed, D, trainer, active_plan)
+            save_milestone_artifact(config, milestone_payload, trainer.step, kind="result")
+
+    print(
+        f"seed={seed}, D={D}: step {trainer.step}/{config.steps}; "
+        f"{active_plan['mode']}, microbatch={active_plan['microbatch']}, compile={active_plan['compiled']}"
+    )
     try:
         if checkpoint is None:
             save_progress()  # A known-good step zero exists before any optimizer update.
@@ -67,15 +103,16 @@ def run_group(config, D, seed, plan):
                 updating = False
             except torch.cuda.OutOfMemoryError:
                 recovery_plan = next_memory_plan(active_plan)
-                print(f"CUDA OOM: rolling back to saved progress; next mode={recovery_plan['mode']}, "
-                      f"microbatch={recovery_plan['microbatch']}, compile={recovery_plan['compiled']}")
+                print(
+                    f"CUDA OOM: rolling back to saved progress; next mode={recovery_plan['mode']}, "
+                    f"microbatch={recovery_plan['microbatch']}, compile={recovery_plan['compiled']}"
+                )
             except RuntimeError as exc:
                 if not active_plan["compiled"]:
                     raise
                 recovery_plan = dict(active_plan, compiled=False)
                 print(f"Compiled execution failed ({type(exc).__name__}); restoring checkpoint in eager FP32.")
             if recovery_plan is not None:
-                # Leave the exception handler before freeing memory (tracebacks retain tensors).
                 del trainer
                 trainer = None
                 release_memory()
@@ -86,33 +123,39 @@ def run_group(config, D, seed, plan):
                 updating = False
                 block_started, block_step = time.monotonic(), trainer.step
                 continue
+
             log_now = trainer.step == 1 or trainer.step % config.log_every == 0 or trainer.step == config.steps
             if log_now:
                 synchronize(config.device)
                 seconds_per_step = (time.monotonic() - block_started) / max(1, trainer.step - block_step)
-                # The first compiled call after a reconnect is startup, not steady-state throughput.
                 if trainer.step - block_step >= min(10, config.log_every) and trainer.step > 1:
                     active_plan["seconds_per_step"] = max(active_plan["seconds_per_step"], seconds_per_step)
                 trainer.plan.update(active_plan)
-                train_values, val_values = trainer.log(losses)
-                print(f"  {trainer.step:5d}/{config.steps}: val x/eps/v="
-                      + "/".join(f"{v:.5f}" for v in val_values)
-                      + f"; {seconds_per_step:.4f} s/update")
+                _, val_values = trainer.log(losses)
+                labels = "/".join(p.removesuffix("-pred") for p in trainer.pred_types)
+                print(
+                    f"  {trainer.step:5d}/{config.steps}: val {labels}="
+                    + "/".join(f"{v:.5f}" for v in val_values)
+                    + f"; {seconds_per_step:.4f} s/update"
+                )
                 block_started, block_step = time.monotonic(), trainer.step
-            if trainer.step % config.checkpoint_every == 0 and trainer.step < config.steps:
-                save_progress()
-        save_progress()  # Allows sampling-only resume if finalization is interrupted.
+            is_milestone = trainer.step in milestone_set
+            if (trainer.step % config.checkpoint_every == 0 or is_milestone) and trainer.step < config.steps:
+                ckpt_payload = save_progress()
+                if is_milestone:
+                    save_milestone_if_needed(ckpt_payload)
+
+        ckpt_payload = save_progress()  # Allows sampling-only resume if finalization is interrupted.
         payload = finish_group(trainer)
         update_timing()
-        payload["group"] = dict(seed=seed, D=D, elapsed_seconds=trainer.elapsed_seconds,
-            peak_gpu_mb=trainer.peak_gpu_mb,
-            mode=active_plan["mode"], compiled=active_plan["compiled"],
-            microbatch=active_plan["microbatch"], fused=active_plan["fused"],
-            device=hardware_info(config).get("gpu", config.device))
+        payload["group"] = _group_metadata(config, seed, D, trainer, active_plan)
         save_artifact(config, payload, "result")
+        if trainer.step in milestone_set:
+            save_milestone_artifact(config, ckpt_payload, trainer.step, kind="checkpoint")
+            if config.evaluate_milestones:
+                save_milestone_artifact(config, payload, trainer.step, kind="result")
         return payload
     except BaseException:
-        # A mid-update interruption could leave partial Adam state. Keep the last good checkpoint.
         if not updating:
             try:
                 save_progress()
@@ -122,6 +165,7 @@ def run_group(config, D, seed, plan):
     finally:
         del trainer
         release_memory()
+
 
 def run_sweep(config):
     """Run every configured job; return records keyed by (seed, D, prediction_type)."""
@@ -133,20 +177,22 @@ def run_sweep(config):
     started = time.monotonic()
     try:
         for seed in config.seeds:
-            pending = [D for D in config.dimensions
-                       if not all((seed, D, pred) in results for pred in PRED_TYPES)]
+            pending = [
+                D
+                for D in config.dimensions
+                if not all((seed, D, pred) in results for pred in config.prediction_types)
+            ]
             if not pending:
                 print(f"seed={seed}: already complete; skipping")
                 continue
             print(f"seed={seed}: {len(pending)} unfinished dimension groups")
             for D in pending:
-                # Calibrate only the next dimension, then immediately produce real results.
                 if D not in plans:
                     plans.update(benchmark_sweep(config, dimensions=(D,)))
                 payload = run_group(config, D, seed, plans[D])
                 for pred, record in payload["records"].items():
                     results[(seed, D, pred)] = dict(record, group=payload["group"])
-            export_reports(config, results)
+            export_reports(config, results, milestone_results=load_milestone_results(config))
     except KeyboardInterrupt:
         stop_reason = "Interrupted. Resume with the same output directory and settings."
         print(stop_reason)
@@ -155,14 +201,18 @@ def run_sweep(config):
         raise
     finally:
         if stop_reason != "All requested seeds completed":
-            # An interruption can happen immediately after a completed result was written.
             results = load_results(config)
-        tables = export_reports(config, results)
+        tables = export_reports(config, results, milestone_results=load_milestone_results(config))
         elapsed_seconds = time.monotonic() - started
-        atomic_json(Path(config.output_dir) / "last_run.json",
-                    dict(status=stop_reason, elapsed_seconds=elapsed_seconds,
-                         completed_jobs=len(results)))
-    print(f"Completed jobs: {len(results)}/{len(config.seeds) * len(config.dimensions) * 3}; "
-          f"this run took {elapsed_seconds / 60:.1f} minutes")
+        atomic_json(
+            Path(config.output_dir) / "last_run.json",
+            dict(
+                status=stop_reason,
+                elapsed_seconds=elapsed_seconds,
+                completed_jobs=len(results),
+            ),
+        )
+    total_jobs = len(config.seeds) * len(config.dimensions) * len(config.prediction_types)
+    print(f"Completed jobs: {len(results)}/{total_jobs}; this run took {elapsed_seconds / 60:.1f} minutes")
     print(f"Results saved to {config.output_dir}")
     return dict(results=results, status=stop_reason, elapsed_seconds=elapsed_seconds, **tables)
