@@ -124,69 +124,150 @@ def plot_sweep(results, config, seed=42, save_dir=None, *, view="target"):
     plt.close(fig)
 
 
-def plot_e0_summary(summary_df, save_dir=None):
-    """Plot E0 metrics vs ambient dimension D across prediction targets."""
-    if summary_df.empty:
-        return None
-    metrics = [
-        ("sliced_W1_2d_mean", "Sliced W1 (2D)"),
-        ("converted_x_nmse_mean", "Converted x-space NMSE"),
-        ("gen_orthogonal_residual_energy_mean", "Orthogonal Residual Energy"),
-    ]
-    available = [(col, label) for col, label in metrics if col in summary_df.columns]
+def _plot_scaling_grid(summary_df, x_col, x_label, panels, *, save_path=None, vline=None, ncols=4):
+    """Plot a multi-panel metric grid against x_col across prediction targets."""
+    available = [panel for panel in panels if panel["col"] in summary_df.columns]
     if not available:
         return None
-    fig, axes = plt.subplots(1, len(available), figsize=(4.8 * len(available), 3.6), layout="constrained")
-    if len(available) == 1:
-        axes = [axes]
-    for ax, (col, label) in zip(axes, available):
+    nrows = (len(available) + ncols - 1) // ncols
+    cols_used = min(ncols, len(available))
+    fig, axes = plt.subplots(
+        nrows, cols_used, figsize=(4.3 * cols_used, 3.5 * nrows), squeeze=False, layout="constrained"
+    )
+    flat_axes = axes.ravel()
+    for idx, (ax, panel) in enumerate(zip(flat_axes, available)):
+        col = panel["col"]
         std_col = col.replace("_mean", "_std")
+        y_values = []
         for pred, group in summary_df.groupby("prediction"):
-            ordered = group.sort_values("D")
-            yerr = ordered[std_col] if std_col in ordered.columns else None
-            ax.errorbar(ordered["D"], ordered[col], yerr=yerr, marker="o", capsize=3, label=pred)
-        ax.set(xscale="log", yscale="log", xlabel="Ambient dimension D", ylabel=label, title=label)
+            ordered = group.sort_values(x_col)
+            y = ordered[col]
+            y_values.append(y)
+            yerr = ordered[std_col] if (std_col in ordered.columns and ordered[std_col].notna().any()) else None
+            ax.errorbar(ordered[x_col], y, yerr=yerr, marker="o", capsize=3, label=pred)
+        if vline is not None:
+            ax.axvline(vline["x"], color="0.5", linestyle="--", linewidth=1, label=vline["label"] if idx == 0 else None)
+        ref_fn = panel.get("ref_fn")
+        if ref_fn is not None:
+            xs = sorted(summary_df[x_col].unique())
+            ax.plot(xs, [ref_fn(x) for x in xs], color="0.4", linestyle=":", linewidth=1.2, label=panel.get("ref_label"))
+        ax.set(xscale="log", xlabel=x_label, ylabel=panel["ylabel"], title=panel["title"])
+        if panel.get("yscale") == "log":
+            all_y = torch.as_tensor([v for s in y_values for v in s.tolist()], dtype=torch.float64)
+            if (all_y > 0).any():
+                ax.set_yscale("log")
+        if "ylim" in panel:
+            ax.set_ylim(*panel["ylim"])
         ax.grid(alpha=0.25)
-        ax.legend(fontsize=8)
-    if save_dir is not None:
-        out = Path(save_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        fig.savefig(out / "e0_dimension_scaling.png", dpi=140, bbox_inches="tight")
+        ax.legend(fontsize=7)
+    for unused in flat_axes[len(available):]:
+        unused.remove()
+    if save_path is not None:
+        out = Path(save_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, dpi=140, bbox_inches="tight")
     plt.show()
     plt.close(fig)
     return fig
 
 
-def plot_e1_summary(summary_df, per_t_df=None, save_dir=None):
-    """Plot E1 metrics vs harmonic count K (and optional per-timestep breakdown)."""
+def plot_e0_summary(summary_df, save_dir=None, *, hidden_dim=256, d_lin=2):
+    """Plot E0 sample, denoising, residual, and weight-spectrum metrics vs ambient dimension D."""
     if summary_df.empty:
         return None
-    metrics = [
-        ("sliced_W1_features_mean", "Sliced W1 (features)"),
-        ("converted_x_nmse_mean", "Converted x-space NMSE"),
-        ("in_subspace_mse_mean", "In-subspace MSE"),
-        ("gen_orthogonal_residual_energy_mean", "Orthogonal Residual Energy"),
+    df = summary_df.copy()
+    if "gen_normalized_orthogonal_residual_energy_mean" not in df.columns and "gen_orthogonal_residual_energy_mean" in df.columns:
+        df["gen_normalized_orthogonal_residual_energy_mean"] = df["gen_orthogonal_residual_energy_mean"] / df["D"]
+    if "gen_normalized_orthogonal_residual_energy_std" not in df.columns and "gen_orthogonal_residual_energy_std" in df.columns:
+        df["gen_normalized_orthogonal_residual_energy_std"] = df["gen_orthogonal_residual_energy_std"] / df["D"]
+    panels = [
+        dict(col="sliced_W1_2d_mean", title="Sliced W1 (2D) vs. D", ylabel="Sliced W1 (2D)", yscale="log"),
+        dict(col="heldout_velocity_mse_mean", title="Held-out velocity MSE vs. D", ylabel="Velocity MSE", yscale="log"),
+        dict(col="converted_x_nmse_mean", title="Converted x-space NMSE vs. D", ylabel="x-space NMSE", yscale="log"),
+        dict(
+            col="gen_normalized_orthogonal_residual_energy_mean",
+            title="Normalized orthogonal residual energy vs. D",
+            ylabel=r"$\mathbb{E}\|(I - PP^\top)\hat x\|^2 / D$",
+            yscale="log",
+        ),
+        dict(col="in_subspace_mse_mean", title="In-subspace MSE (denoising) vs. D", ylabel="In-subspace MSE", yscale="log"),
+        dict(
+            col="gen_orthogonal_residual_energy_mean",
+            title="Orthogonal residual energy (raw) vs. D",
+            ylabel=r"$\mathbb{E}\|(I - PP^\top)\hat x\|^2$",
+            yscale="log",
+        ),
+        dict(
+            col="effective_rank_mean",
+            title="Effective output rank vs. D",
+            ylabel="Effective rank",
+            ref_fn=lambda D: min(D, hidden_dim),
+            ref_label=f"min(D, h={hidden_dim})",
+        ),
+        dict(
+            col="in_subspace_weight_energy_frac_mean",
+            title="In-subspace weight energy fraction vs. D",
+            ylabel=r"$\|P^\top W_{out}\|_F^2 / \|W_{out}\|_F^2$",
+            ylim=(-0.03, 1.05),
+            ref_fn=lambda D: min(1.0, d_lin / D),
+            ref_label=f"isotropic ({d_lin}/D)",
+        ),
     ]
-    available = [(col, label) for col, label in metrics if col in summary_df.columns]
-    fig, axes = plt.subplots(1, len(available), figsize=(4.4 * len(available), 3.6), layout="constrained")
-    if len(available) == 1:
-        axes = [axes]
-    for ax, (col, label) in zip(axes, available):
-        std_col = col.replace("_mean", "_std")
-        for pred, group in summary_df.groupby("prediction"):
-            ordered = group.sort_values("K")
-            yerr = ordered[std_col] if std_col in ordered.columns else None
-            ax.errorbar(ordered["K"], ordered[col], yerr=yerr, marker="o", capsize=3, label=pred)
-        ax.axvline(128, color="0.5", linestyle="--", linewidth=1, label="2K = h = 256" if col == available[0][0] else None)
-        ax.set(xscale="log", yscale="log", xlabel="Harmonics K", ylabel=label, title=label)
-        ax.grid(alpha=0.25)
-        ax.legend(fontsize=8)
-    if save_dir is not None:
-        out = Path(save_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        fig.savefig(out / "e1_harmonic_scaling.png", dpi=140, bbox_inches="tight")
-    plt.show()
-    plt.close(fig)
+    save_path = Path(save_dir) / "e0_dimension_scaling.png" if save_dir is not None else None
+    return _plot_scaling_grid(df, "D", "Ambient dimension D", panels, save_path=save_path)
+
+
+def plot_e1_summary(summary_df, per_t_df=None, save_dir=None, *, D=512, hidden_dim=256):
+    """Plot E1 sample, denoising, residual, and weight-spectrum metrics vs harmonic count K."""
+    if summary_df.empty:
+        return None
+    df = summary_df.copy()
+    if "gen_normalized_orthogonal_residual_energy_mean" not in df.columns and "gen_orthogonal_residual_energy_mean" in df.columns:
+        df["gen_normalized_orthogonal_residual_energy_mean"] = df["gen_orthogonal_residual_energy_mean"] / float(D)
+    if "gen_normalized_orthogonal_residual_energy_std" not in df.columns and "gen_orthogonal_residual_energy_std" in df.columns:
+        df["gen_normalized_orthogonal_residual_energy_std"] = df["gen_orthogonal_residual_energy_std"] / float(D)
+    panels = [
+        dict(col="sliced_W1_features_mean", title="Sliced W1 (features) vs. K", ylabel="Sliced W1", yscale="log"),
+        dict(col="heldout_velocity_mse_mean", title="Held-out velocity MSE vs. K", ylabel="Velocity MSE", yscale="log"),
+        dict(col="converted_x_nmse_mean", title="Converted x-space NMSE vs. K", ylabel="x-space NMSE", yscale="log"),
+        dict(
+            col="gen_normalized_orthogonal_residual_energy_mean",
+            title="Normalized orthogonal residual energy vs. K",
+            ylabel=r"$\mathbb{E}\|(I - PP^\top)\hat x\|^2 / D$",
+            yscale="log",
+        ),
+        dict(col="in_subspace_mse_mean", title="In-subspace MSE (denoising) vs. K", ylabel="In-subspace MSE", yscale="log"),
+        dict(
+            col="gen_orthogonal_residual_energy_mean",
+            title="Orthogonal residual energy (raw) vs. K",
+            ylabel=r"$\mathbb{E}\|(I - PP^\top)\hat x\|^2$",
+            yscale="log",
+        ),
+        dict(
+            col="effective_rank_mean",
+            title="Effective output rank vs. K",
+            ylabel="Effective rank",
+            ref_fn=lambda K: min(D, hidden_dim),
+            ref_label=f"bottleneck h={hidden_dim}",
+        ),
+        dict(
+            col="in_subspace_weight_energy_frac_mean",
+            title="In-subspace weight energy fraction vs. K",
+            ylabel=r"$\|P^\top W_{out}\|_F^2 / \|W_{out}\|_F^2$",
+            ylim=(-0.03, 1.05),
+            ref_fn=lambda K: min(1.0, (2.0 * K) / D),
+            ref_label="isotropic (2K/D)",
+        ),
+    ]
+    save_path = Path(save_dir) / "e1_harmonic_scaling.png" if save_dir is not None else None
+    fig = _plot_scaling_grid(
+        df,
+        "K",
+        "Harmonics K",
+        panels,
+        save_path=save_path,
+        vline=dict(x=hidden_dim / 2.0, label=f"2K = h = {hidden_dim}"),
+    )
 
     if per_t_df is not None and not per_t_df.empty and "K" in per_t_df.columns:
         ks = sorted(per_t_df["K"].unique())

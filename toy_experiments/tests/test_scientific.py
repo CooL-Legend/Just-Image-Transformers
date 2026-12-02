@@ -205,9 +205,12 @@ def test_isolated_rng_streams_and_signature_step_invariance(tmp_path):
             "converted_x_nmse",
             "in_subspace_mse",
             "denoise_orthogonal_residual_energy",
+            "denoise_normalized_orthogonal_residual_energy",
             "gen_orthogonal_residual_energy",
+            "gen_normalized_orthogonal_residual_energy",
             "sv_max",
             "effective_rank",
+            "in_subspace_weight_energy_frac",
             "mean_theoretical_v_mse_bound",
         ):
             assert math.isfinite(metrics[key])

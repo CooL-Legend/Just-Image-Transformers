@@ -1,6 +1,7 @@
 """Exercise the standardized E0 and E1 notebooks inside toy_experiments."""
 
 import ast
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -57,7 +58,7 @@ def test_standardized_e0_notebook(tmp_path, monkeypatch):
     ns = _run_notebook(
         E0_NOTEBOOK,
         monkeypatch,
-        transform_settings=lambda src: src.replace('STAGE = "e0_pilot"', 'STAGE = "smoke"', 1),
+        transform_settings=lambda src: re.sub(r'^STAGE\s*=.*$', 'STAGE = "smoke"', src, count=1, flags=re.MULTILINE),
         after_settings=override_e0,
     )
     assert ns["output"]["coverage"]["status"].eq("complete").all()
@@ -65,6 +66,7 @@ def test_standardized_e0_notebook(tmp_path, monkeypatch):
     assert (tmp_path / "e0" / "per_timestep.csv").is_file()
     assert (tmp_path / "e0" / "singular_values.csv").is_file()
     assert (tmp_path / "e0" / "milestones.csv").is_file()
+    assert (tmp_path / "e0" / "figures" / "e0_dimension_scaling.png").is_file()
 
 
 def test_standardized_e1_notebook(tmp_path, monkeypatch):
@@ -98,7 +100,7 @@ def test_standardized_e1_notebook(tmp_path, monkeypatch):
     ns = _run_notebook(
         E1_NOTEBOOK,
         monkeypatch,
-        transform_settings=lambda src: src.replace('STAGE = "e1_pilot"', 'STAGE = "smoke"', 1),
+        transform_settings=lambda src: re.sub(r'^STAGE\s*=.*$', 'STAGE = "smoke"', src, count=1, flags=re.MULTILINE),
         after_settings=override_e1,
     )
     assert ns["output"]["exit_code"] == 0
@@ -107,3 +109,4 @@ def test_standardized_e1_notebook(tmp_path, monkeypatch):
     assert (tmp_path / "e1" / "sweep_per_timestep.csv").is_file()
     assert (tmp_path / "e1" / "sweep_singular_values.csv").is_file()
     assert (tmp_path / "e1" / "sweep_milestones.csv").is_file()
+    assert (tmp_path / "e1" / "figures" / "e1_harmonic_scaling.png").is_file()
