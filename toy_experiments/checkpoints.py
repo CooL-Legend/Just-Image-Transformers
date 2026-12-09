@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from .config import scientific_settings, signature, validate_config
+from .metrics import enrich_record_metrics
 
 
 class IncompatibleCheckpoint(ValueError):
@@ -147,6 +148,12 @@ def load_milestone_results(config):
             for path in sorted(milestone_dir.glob("result_step_*.pt")):
                 payload = torch.load(path, map_location="cpu", weights_only=False)
                 validate_artifact(payload, config, D, seed, "result")
+                if "projection" in payload:
+                    payload = dict(payload)
+                    payload["records"] = {
+                        pred: enrich_record_metrics(record, payload["projection"], config)
+                        for pred, record in payload["records"].items()
+                    }
                 rows.append(payload)
     return rows
 
@@ -194,6 +201,8 @@ def load_results(config):
         for D in config.dimensions:
             payload = completed_group(config, D, seed)
             if payload is not None:
+                projection = payload.get("projection")
                 for pred, record in payload["records"].items():
-                    results[(seed, D, pred)] = dict(record, group=payload["group"])
+                    enriched = enrich_record_metrics(record, projection, config) if projection is not None else record
+                    results[(seed, D, pred)] = dict(enriched, group=payload["group"])
     return results

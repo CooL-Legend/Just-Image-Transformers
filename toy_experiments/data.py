@@ -65,9 +65,11 @@ def population_second_moment(config) -> float:
 
 
 def signal_scale(config, D: int) -> float:
-    """Population-level normalization factor enforcing E[||x||_2^2] = D."""
+    """Population-level normalization factor enforcing E[||x||_2^2] = D (or target_signal_energy)."""
     if config.signal_normalization == "none":
         return 1.0
+    if config.signal_normalization == "fixed_energy":
+        return math.sqrt(config.target_signal_energy / population_second_moment(config))
     if config.signal_normalization != "unit_average_variance":
         raise ValueError(f"Unknown signal_normalization {config.signal_normalization!r}")
     return math.sqrt(D / population_second_moment(config))

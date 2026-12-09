@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from .data import fourier_group_indices, signal_scale
 from .losses import _prediction_to_velocity, _prediction_to_x0
 
 
@@ -267,3 +268,168 @@ def output_weight_spectrum(model: torch.nn.Module, P: torch.Tensor):
             "in_subspace_weight_energy_frac": in_energy / max(total_energy, 1e-12),
         },
     }
+
+
+FOURIER_METRIC_KEYS = (
+    "fourier_mean_normalized_radius",
+    "fourier_radial_mae",
+    "fourier_radial_rmse",
+    "fourier_phase_error",
+    "fourier_phase_consistency",
+    "fourier_valid_phase_fraction",
+    "fourier_in_subspace_nearest_manifold_nmse",
+    "fourier_nearest_manifold_nmse",
+)
+
+
+def state_dict_parameter_count(state_dict: dict) -> int:
+    """Compute parameter count from a saved Model state_dict, excluding scalar buffers."""
+    return sum(int(v.numel()) for k, v in state_dict.items() if k != "skip_sign")
+
+
+def _max_group_projection(c_g: torch.Tensor, s_g: torch.Tensor, freqs: torch.Tensor, *, chunk_size: int = 1024) -> torch.Tensor:
+    """Return max_{u in [0, 2*pi)} sum_k (c_k cos(k u) + s_k sin(k u)) per sample."""
+    n_samples = c_g.shape[0]
+    if c_g.shape[1] == 1:
+        return torch.hypot(c_g[:, 0], s_g[:, 0])
+    max_freq = int(freqs.max().item())
+    n_grid = max(1024, 16 * max_freq)
+    step = 2.0 * math.pi / n_grid
+    grid = torch.arange(n_grid, dtype=torch.float64) * step
+    ang = grid[:, None] * freqs[None, :]
+    basis = torch.stack((ang.cos(), ang.sin()), dim=-1).reshape(n_grid, -1)
+    flat_g = torch.stack((c_g, s_g), dim=-1).reshape(n_samples, -1)
+    offsets = torch.linspace(-1.0, 1.0, 33, dtype=torch.float64)
+
+    out = torch.empty(n_samples, dtype=torch.float64)
+    for start in range(0, n_samples, chunk_size):
+        stop = min(start + chunk_size, n_samples)
+        dots = flat_g[start:stop] @ basis.T
+        u_best = grid[dots.argmax(dim=1)]
+        cur_step = step
+        cb, sb = c_g[start:stop], s_g[start:stop]
+        best_vals = None
+        for _ in range(2):
+            cand_u = u_best[:, None] + cur_step * offsets[None, :]
+            cand_ang = cand_u[:, :, None] * freqs[None, None, :]
+            cand_dots = (cb[:, None, :] * cand_ang.cos() + sb[:, None, :] * cand_ang.sin()).sum(dim=-1)
+            best_idx = cand_dots.argmax(dim=1)
+            rows = torch.arange(stop - start)
+            u_best = cand_u[rows, best_idx]
+            best_vals = cand_dots[rows, best_idx]
+            cur_step /= 16.0
+        out[start:stop] = best_vals
+    return out
+
+
+@torch.no_grad()
+def fourier_geometry_metrics(samples_D: torch.Tensor, samples_features: torch.Tensor | None, P: torch.Tensor, config) -> dict:
+    """Compute Fourier radial error, within-group phase consistency/coverage, and nearest-manifold NMSE."""
+    if config.distribution != "fourier":
+        return {}
+    z, projection = _validate_subspace_inputs(samples_D, P)
+    K = int(config.harmonics)
+    d = int(config.fourier_latent_dim)
+    grouping = config.fourier_grouping
+    D = projection.shape[0]
+    if projection.shape[1] != 2 * K:
+        raise ValueError(f"Expected projection with {2 * K} columns, got {projection.shape[1]}")
+    feat = (z @ projection) if samples_features is None else samples_features.detach().cpu().to(dtype=torch.float64)
+    if feat.shape != (z.shape[0], 2 * K):
+        raise ValueError(f"Expected features shape ({z.shape[0]}, {2 * K}), got {tuple(feat.shape)}")
+    if not torch.isfinite(feat).all():
+        raise FloatingPointError("Fourier metrics require finite feature projections")
+
+    scale = signal_scale(config, D)
+    true_energy = scale ** 2
+    true_radius = scale / math.sqrt(K)
+    n_samples = feat.shape[0]
+
+    pairs = feat.reshape(n_samples, K, 2) / true_radius
+    radii = pairs.norm(dim=-1)
+    angles = torch.atan2(pairs[..., 1], pairs[..., 0])
+    valid_r = radii > 0.1
+
+    group_idx = fourier_group_indices(K, d, grouping, device="cpu")
+    group_lists = [[i for i in range(K) if int(group_idx[i].item()) == g] for g in range(d)]
+
+    defined_errors = []
+    num_pairs = 0
+    total_valid = 0
+    for idx_list in group_lists:
+        if len(idx_list) < 2:
+            continue
+        i0 = idx_list[0]
+        f0 = i0 + 1
+        for i in idx_list[1:]:
+            f = i + 1
+            gcd_val = math.gcd(f0, f)
+            a0, af = f0 // gcd_val, f // gcd_val
+            valid = valid_r[:, i0] & valid_r[:, i]
+            cnt = int(valid.sum().item())
+            num_pairs += 1
+            total_valid += cnt
+            if cnt > 0:
+                err = 1.0 - torch.cos(a0 * angles[valid, i] - af * angles[valid, i0])
+                defined_errors.append(err.mean().item())
+
+    if num_pairs == 0:
+        phase_error = math.nan
+        phase_consistency = math.nan
+        valid_phase_fraction = math.nan
+    elif not defined_errors:
+        phase_error = math.nan
+        phase_consistency = math.nan
+        valid_phase_fraction = 0.0
+    else:
+        phase_error = float(sum(defined_errors) / len(defined_errors))
+        phase_consistency = float(1.0 - phase_error)
+        valid_phase_fraction = float(total_valid / (n_samples * num_pairs))
+
+    feat_pairs = feat.reshape(n_samples, K, 2)
+    max_dot_sum = torch.zeros(n_samples, dtype=torch.float64)
+    for idx_list in group_lists:
+        freqs = torch.tensor([i + 1 for i in idx_list], dtype=torch.float64)
+        c_g = feat_pairs[:, idx_list, 0]
+        s_g = feat_pairs[:, idx_list, 1]
+        max_dot_sum += (scale / math.sqrt(K)) * _max_group_projection(c_g, s_g, freqs)
+
+    feat_norm_sq = feat.square().sum(dim=-1)
+    in_sub_dist_sq = (feat_norm_sq + true_energy - 2.0 * max_dot_sum).clamp_min(0.0)
+    in_sub_nearest_nmse = in_sub_dist_sq.mean().item() / max(true_energy, 1e-12)
+    ortho_energy = orthogonal_residual_energy(z, projection)
+    nearest_nmse = in_sub_nearest_nmse + ortho_energy / max(true_energy, 1e-12)
+
+    return {
+        "fourier_mean_normalized_radius": radii.mean().item(),
+        "fourier_radial_mae": (radii - 1.0).abs().mean().item(),
+        "fourier_radial_rmse": (radii - 1.0).square().mean().sqrt().item(),
+        "fourier_phase_error": phase_error,
+        "fourier_phase_consistency": phase_consistency,
+        "fourier_valid_phase_fraction": valid_phase_fraction,
+        "fourier_in_subspace_nearest_manifold_nmse": in_sub_nearest_nmse,
+        "fourier_nearest_manifold_nmse": nearest_nmse,
+    }
+
+
+def enrich_record_metrics(record: dict, projection: torch.Tensor, config) -> dict:
+    """Return a shallow-copied record with parameter_count and Fourier geometry metrics filled in."""
+    metrics = dict(record.get("metrics", {}))
+    if "parameter_count" not in metrics and "model_state_dict" in record:
+        metrics["parameter_count"] = state_dict_parameter_count(record["model_state_dict"])
+    if (
+        config.distribution == "fourier"
+        and "samples_D" in record
+        and any(k not in metrics for k in FOURIER_METRIC_KEYS)
+    ):
+        metrics.update(
+            fourier_geometry_metrics(
+                record["samples_D"],
+                record.get("samples_features"),
+                projection,
+                config,
+            )
+        )
+    updated = dict(record)
+    updated["metrics"] = metrics
+    return updated

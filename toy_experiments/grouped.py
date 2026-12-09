@@ -22,6 +22,7 @@ from .data import make_projection, sample_observations, sample_underlying_data
 from .losses import _prediction_to_velocity, sample_t
 from .metrics import (
     denoising_metrics,
+    fourier_geometry_metrics,
     in_subspace_energy,
     off_plane_rms,
     orthogonal_residual_energy,
@@ -30,7 +31,7 @@ from .metrics import (
     sliced_wasserstein_1,
     theoretical_rank_bounds,
 )
-from .model import Model
+from .model import Model, model_parameter_count
 from .runtime import (
     capture_rng,
     cpu_tree,
@@ -134,6 +135,7 @@ class GroupTrainer:
         self.plan = dict(plan)
         self.step = 0
         self.elapsed_seconds = 0.0
+        self.train_elapsed_seconds = 0.0
         self.peak_gpu_mb = 0.0
         self.last_grad_norms = None
         self.histories = {p: {"train": [], "val": [], "grad_norm": []} for p in self.pred_types}
@@ -328,6 +330,7 @@ class GroupTrainer:
             projection=self.P.detach().cpu(),
             histories=copy.deepcopy(self.histories),
             elapsed_seconds=self.elapsed_seconds,
+            train_elapsed_seconds=self.train_elapsed_seconds,
             peak_gpu_mb=self.peak_gpu_mb,
             plan=dict(self.plan),
             hardware=hardware_info(self.config),
@@ -364,6 +367,8 @@ class GroupTrainer:
             self.train_generator.set_state(checkpoint["train_rng"].cpu())
         self.step, self.histories = checkpoint["step"], copy.deepcopy(checkpoint["histories"])
         self.elapsed_seconds = checkpoint["elapsed_seconds"]
+        # Historical checkpoints without train_elapsed_seconds remain unavailable (None/N/A).
+        self.train_elapsed_seconds = checkpoint.get("train_elapsed_seconds", None)
         self.peak_gpu_mb = checkpoint["peak_gpu_mb"]
 
 
@@ -520,7 +525,10 @@ def finish_group(trainer):
             **spectrum["summary"],
             "mean_theoretical_v_mse_bound": bounds["mean_theoretical_v_mse_bound"],
             "mean_theoretical_x_nmse_bound": bounds["mean_theoretical_x_nmse_bound"],
+            "parameter_count": model_parameter_count(model),
         }
+        if config.distribution == "fourier":
+            metrics.update(fourier_geometry_metrics(ambient, projected, P_cpu, config))
         records[pred] = dict(
             seed=trainer.seed,
             D=trainer.D,

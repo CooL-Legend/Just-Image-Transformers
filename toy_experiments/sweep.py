@@ -39,6 +39,7 @@ def _group_metadata(config, seed, D, trainer, active_plan):
         seed=seed,
         D=D,
         elapsed_seconds=trainer.elapsed_seconds,
+        train_elapsed_seconds=trainer.train_elapsed_seconds,
         peak_gpu_mb=trainer.peak_gpu_mb,
         mode=active_plan["mode"],
         compiled=active_plan["compiled"],
@@ -64,15 +65,20 @@ def run_group(config, D, seed, plan):
     if checkpoint:
         trainer.restore(checkpoint)
     prior_seconds = trainer.elapsed_seconds
+    prior_train_seconds = trainer.train_elapsed_seconds
+    non_train_delta = 0.0
     start = time.monotonic()
     updating = False
     milestone_set = set(config.milestone_steps)
 
-    def update_timing():
-        trainer.elapsed_seconds = prior_seconds + (time.monotonic() - start)
+    def update_timing(*, include_train: bool = True):
+        wall_delta = time.monotonic() - start
+        trainer.elapsed_seconds = prior_seconds + wall_delta
+        if include_train and prior_train_seconds is not None:
+            trainer.train_elapsed_seconds = max(0.0, prior_train_seconds + wall_delta - non_train_delta)
 
-    def save_progress():
-        update_timing()
+    def save_progress(*, include_train: bool = True):
+        update_timing(include_train=include_train)
         payload = trainer.checkpoint()
         save_artifact(config, payload)
         return payload
@@ -120,6 +126,10 @@ def run_group(config, D, seed, plan):
                 active_plan = recovery_plan
                 trainer = GroupTrainer(config, D, seed, active_plan)
                 trainer.restore(checkpoint)
+                prior_seconds = trainer.elapsed_seconds
+                prior_train_seconds = trainer.train_elapsed_seconds
+                non_train_delta = 0.0
+                start = time.monotonic()
                 updating = False
                 block_started, block_step = time.monotonic(), trainer.step
                 continue
@@ -131,7 +141,9 @@ def run_group(config, D, seed, plan):
                 if trainer.step - block_step >= min(10, config.log_every) and trainer.step > 1:
                     active_plan["seconds_per_step"] = max(active_plan["seconds_per_step"], seconds_per_step)
                 trainer.plan.update(active_plan)
+                log_t0 = time.monotonic()
                 _, val_values = trainer.log(losses)
+                non_train_delta += time.monotonic() - log_t0
                 labels = "/".join(p.removesuffix("-pred") for p in trainer.pred_types)
                 print(
                     f"  {trainer.step:5d}/{config.steps}: val {labels}="
@@ -141,13 +153,16 @@ def run_group(config, D, seed, plan):
                 block_started, block_step = time.monotonic(), trainer.step
             is_milestone = trainer.step in milestone_set
             if (trainer.step % config.checkpoint_every == 0 or is_milestone) and trainer.step < config.steps:
+                io_t0 = time.monotonic()
                 ckpt_payload = save_progress()
                 if is_milestone:
                     save_milestone_if_needed(ckpt_payload)
+                non_train_delta += time.monotonic() - io_t0
 
+        synchronize(config.device)
         ckpt_payload = save_progress()  # Allows sampling-only resume if finalization is interrupted.
         payload = finish_group(trainer)
-        update_timing()
+        update_timing(include_train=False)
         payload["group"] = _group_metadata(config, seed, D, trainer, active_plan)
         save_artifact(config, payload, "result")
         if trainer.step in milestone_set:

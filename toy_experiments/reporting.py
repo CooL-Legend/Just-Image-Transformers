@@ -1,12 +1,15 @@
-"""Quality, denoising, spectral, milestone, coverage, and multi-seed CSV exports."""
+"""Quality, denoising, spectral, milestone, coverage, CI, and interaction CSV exports."""
 
+import math
 import os
 from pathlib import Path
 
 import pandas as pd
+from scipy import stats
 
 from .checkpoints import atomic_json, load_artifact
 from .config import quality_metric
+from .metrics import state_dict_parameter_count
 
 DEFAULT_PAIRED_METRICS = (
     "heldout_velocity_mse",
@@ -14,7 +17,58 @@ DEFAULT_PAIRED_METRICS = (
     "sliced_W1_features",
     "in_subspace_mse",
     "gen_normalized_orthogonal_residual_energy",
+    "effective_rank",
+    "fourier_nearest_manifold_nmse",
+    "fourier_radial_mae",
+    "fourier_phase_error",
+    "fourier_phase_consistency",
+    "fourier_valid_phase_fraction",
 )
+
+DEFAULT_INTERACTION_METRICS = (
+    "heldout_velocity_mse",
+    "converted_x_nmse",
+    "fourier_nearest_manifold_nmse",
+    "sliced_W1_features",
+    "gen_normalized_orthogonal_residual_energy",
+)
+
+
+def _series_ci95_stats(series: pd.Series) -> dict:
+    clean = pd.to_numeric(series, errors="coerce").dropna()
+    n = len(clean)
+    if n == 0:
+        return dict(mean=math.nan, std=math.nan, ci95_half=math.nan, ci95_low=math.nan, ci95_high=math.nan)
+    mean = float(clean.mean())
+    if n < 2:
+        return dict(mean=mean, std=math.nan, ci95_half=math.nan, ci95_low=math.nan, ci95_high=math.nan)
+    std = float(clean.std(ddof=1))
+    t_crit = float(stats.t.ppf(0.975, df=n - 1))
+    half = t_crit * std / math.sqrt(n)
+    return dict(mean=mean, std=std, ci95_half=half, ci95_low=mean - half, ci95_high=mean + half)
+
+
+def _aggregate_stat_columns(df: pd.DataFrame, group_cols: list[str], stat_cols: list[str], *, extra_aggs=None) -> pd.DataFrame:
+    rows = []
+    for keys, sub in df.groupby(group_cols, sort=True, dropna=False):
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        row = dict(zip(group_cols, keys))
+        row["seed_count"] = int(sub["seed"].nunique())
+        for col in stat_cols:
+            st = _series_ci95_stats(sub[col])
+            row[f"{col}_mean"] = st["mean"]
+            row[f"{col}_std"] = st["std"]
+            row[f"{col}_ci95_half"] = st["ci95_half"]
+            row[f"{col}_ci95_low"] = st["ci95_low"]
+            row[f"{col}_ci95_high"] = st["ci95_high"]
+        if extra_aggs:
+            for name, col_name in extra_aggs.items():
+                if col_name in sub.columns:
+                    clean = pd.to_numeric(sub[col_name], errors="coerce").dropna()
+                    row[name] = float(clean.mean()) if len(clean) else math.nan
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def paired_seed_gaps(
@@ -59,7 +113,7 @@ def paired_prediction_gaps(
     *,
     metrics=DEFAULT_PAIRED_METRICS,
 ):
-    """Aggregate per-seed paired x-vs-v gaps (positive v_minus_x indicates x-pred advantage)."""
+    """Aggregate per-seed paired x-vs-v gaps with mean, std, and Student's t 95% CIs."""
     per_seed = paired_seed_gaps(quality_df, group_cols=group_cols, metrics=metrics)
     active_groups = [col for col in group_cols if col in quality_df.columns]
     present = [m for m in metrics if m in quality_df.columns]
@@ -70,20 +124,132 @@ def paired_prediction_gaps(
     ]
     columns = [*active_groups, "seed_count"]
     for col in stat_cols:
-        columns.extend([f"{col}_mean", f"{col}_std"])
+        columns.extend([f"{col}_mean", f"{col}_std", f"{col}_ci95_half", f"{col}_ci95_low", f"{col}_ci95_high"])
     if per_seed.empty:
         return pd.DataFrame(columns=columns)
+    return _aggregate_stat_columns(per_seed, active_groups, stat_cols).sort_values(active_groups).reset_index(drop=True)
 
-    aggs = {"seed_count": ("seed", "nunique")}
+
+def paired_factor_penalties(
+    quality_df: pd.DataFrame,
+    *,
+    factor_col: str,
+    low_value,
+    high_value,
+    group_cols=("h", "D"),
+    metrics=DEFAULT_INTERACTION_METRICS,
+):
+    """Compute paired per-seed complexity penalties G(h) = L(high, h) - L(low, h) per prediction target."""
+    active_groups = [col for col in group_cols if col in quality_df.columns]
+    present = [m for m in metrics if m in quality_df.columns]
+    per_seed_cols = ["seed", "prediction", *active_groups, f"{factor_col}_low", f"{factor_col}_high"]
+    stat_cols = []
+    for m in present:
+        per_seed_cols.extend([f"{m}_low", f"{m}_high", f"{m}_penalty", f"{m}_ratio"])
+        stat_cols.extend([f"{m}_low", f"{m}_high", f"{m}_penalty", f"{m}_ratio"])
+
+    summary_cols = ["prediction", *active_groups, f"{factor_col}_low", f"{factor_col}_high", "seed_count"]
     for col in stat_cols:
-        aggs[f"{col}_mean"] = (col, "mean")
-        aggs[f"{col}_std"] = (col, "std")
-    return (
-        per_seed.groupby(active_groups, as_index=False)
-        .agg(**aggs)
-        .sort_values(active_groups)
-        .reset_index(drop=True)
+        summary_cols.extend([f"{col}_mean", f"{col}_std", f"{col}_ci95_half", f"{col}_ci95_low", f"{col}_ci95_high"])
+
+    if quality_df.empty or not present or factor_col not in quality_df.columns:
+        return pd.DataFrame(columns=per_seed_cols), pd.DataFrame(columns=summary_cols)
+
+    key_cols = ["seed", "prediction", *active_groups]
+    low_df = quality_df[quality_df[factor_col] == low_value].set_index(key_cols)
+    high_df = quality_df[quality_df[factor_col] == high_value].set_index(key_cols)
+    common = low_df.index.intersection(high_df.index)
+    if len(common) == 0:
+        return pd.DataFrame(columns=per_seed_cols), pd.DataFrame(columns=summary_cols)
+
+    low_sub = low_df.loc[common]
+    high_sub = high_df.loc[common]
+    per_seed = low_sub[[]].reset_index()
+    per_seed[f"{factor_col}_low"] = low_value
+    per_seed[f"{factor_col}_high"] = high_value
+    for m in present:
+        lo_val = pd.to_numeric(low_sub[m], errors="coerce").to_numpy()
+        hi_val = pd.to_numeric(high_sub[m], errors="coerce").to_numpy()
+        per_seed[f"{m}_low"] = lo_val
+        per_seed[f"{m}_high"] = hi_val
+        per_seed[f"{m}_penalty"] = hi_val - lo_val
+        per_seed[f"{m}_ratio"] = hi_val / pd.Series(lo_val).clip(lower=1e-12).to_numpy()
+    per_seed = per_seed.sort_values(["prediction", *active_groups, "seed"]).reset_index(drop=True)
+
+    summary = _aggregate_stat_columns(
+        per_seed, ["prediction", *active_groups], stat_cols
     )
+    summary.insert(len(["prediction", *active_groups]), f"{factor_col}_low", low_value)
+    summary.insert(len(["prediction", *active_groups]) + 1, f"{factor_col}_high", high_value)
+    summary = summary.sort_values(["prediction", *active_groups]).reset_index(drop=True)
+    return per_seed, summary
+
+
+def width_rescue_contrasts(
+    per_seed_penalties: pd.DataFrame,
+    *,
+    width_col: str = "h",
+    narrow_width: int | None = None,
+    wide_width: int | None = None,
+    metrics=DEFAULT_INTERACTION_METRICS,
+) -> pd.DataFrame:
+    """Measure paired change in penalty G(h_wide) - G(h_narrow) across network widths."""
+    present = [m for m in metrics if f"{m}_penalty" in per_seed_penalties.columns]
+    cols = ["prediction", "narrow_width", "wide_width", "seed_count"]
+    for m in present:
+        cols.extend(
+            [
+                f"{m}_penalty_narrow_mean",
+                f"{m}_penalty_wide_mean",
+                f"{m}_rescue_delta_mean",
+                f"{m}_rescue_delta_std",
+                f"{m}_rescue_delta_ci95_half",
+                f"{m}_rescue_delta_ci95_low",
+                f"{m}_rescue_delta_ci95_high",
+                f"{m}_wide_over_narrow_mean",
+            ]
+        )
+    if per_seed_penalties.empty or not present or width_col not in per_seed_penalties.columns:
+        return pd.DataFrame(columns=cols)
+    widths = sorted(pd.to_numeric(per_seed_penalties[width_col], errors="coerce").dropna().unique())
+    if len(widths) < 2:
+        return pd.DataFrame(columns=cols)
+    w_narrow = int(widths[0]) if narrow_width is None else int(narrow_width)
+    w_wide = int(widths[-1]) if wide_width is None else int(wide_width)
+
+    narrow_df = per_seed_penalties[per_seed_penalties[width_col] == w_narrow].set_index(["seed", "prediction"])
+    wide_df = per_seed_penalties[per_seed_penalties[width_col] == w_wide].set_index(["seed", "prediction"])
+    common = narrow_df.index.intersection(wide_df.index)
+    if len(common) == 0:
+        return pd.DataFrame(columns=cols)
+
+    paired = narrow_df.loc[common][[]].reset_index()
+    paired["narrow_width"] = w_narrow
+    paired["wide_width"] = w_wide
+    for m in present:
+        g_narrow = pd.to_numeric(narrow_df.loc[common, f"{m}_penalty"], errors="coerce").to_numpy()
+        g_wide = pd.to_numeric(wide_df.loc[common, f"{m}_penalty"], errors="coerce").to_numpy()
+        paired[f"{m}_narrow"] = g_narrow
+        paired[f"{m}_wide"] = g_wide
+        paired[f"{m}_delta"] = g_wide - g_narrow
+        paired[f"{m}_ratio"] = g_wide / pd.Series(g_narrow).where(pd.Series(g_narrow).abs() > 1e-12, math.nan).to_numpy()
+
+    rows = []
+    for pred, sub in paired.groupby("prediction", sort=True):
+        row = {"prediction": pred, "narrow_width": w_narrow, "wide_width": w_wide, "seed_count": int(sub["seed"].nunique())}
+        for m in present:
+            st = _series_ci95_stats(sub[f"{m}_delta"])
+            row[f"{m}_penalty_narrow_mean"] = float(pd.to_numeric(sub[f"{m}_narrow"], errors="coerce").mean())
+            row[f"{m}_penalty_wide_mean"] = float(pd.to_numeric(sub[f"{m}_wide"], errors="coerce").mean())
+            row[f"{m}_rescue_delta_mean"] = st["mean"]
+            row[f"{m}_rescue_delta_std"] = st["std"]
+            row[f"{m}_rescue_delta_ci95_half"] = st["ci95_half"]
+            row[f"{m}_rescue_delta_ci95_low"] = st["ci95_low"]
+            row[f"{m}_rescue_delta_ci95_high"] = st["ci95_high"]
+            ratio_clean = pd.to_numeric(sub[f"{m}_ratio"], errors="coerce").dropna()
+            row[f"{m}_wide_over_narrow_mean"] = float(ratio_clean.mean()) if len(ratio_clean) else math.nan
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def aggregate_quality(frame, metric="sliced_W1_2d"):
@@ -111,34 +277,59 @@ def aggregate_quality(frame, metric="sliced_W1_2d"):
         "in_subspace_weight_energy_frac",
         "mean_theoretical_v_mse_bound",
         "mean_theoretical_x_nmse_bound",
+        "fourier_mean_normalized_radius",
+        "fourier_radial_mae",
+        "fourier_radial_rmse",
+        "fourier_phase_error",
+        "fourier_phase_consistency",
+        "fourier_valid_phase_fraction",
+        "fourier_in_subspace_nearest_manifold_nmse",
+        "fourier_nearest_manifold_nmse",
+        "parameter_count",
+        "elapsed_seconds",
+        "train_elapsed_seconds",
     ]
     present = [m for m in base_metrics if m in frame.columns]
     columns = ["D", "prediction", "seed_count"]
     for m in present:
-        columns.extend([f"{m}_mean", f"{m}_std"])
+        columns.extend([f"{m}_mean", f"{m}_std", f"{m}_ci95_half", f"{m}_ci95_low", f"{m}_ci95_high"])
     if "real_vs_real_W1" in frame.columns:
         columns.append("real_vs_real_W1_mean")
     if frame.empty:
         return pd.DataFrame(columns=columns)
-    aggs = {"seed_count": ("seed", "nunique")}
-    for m in present:
-        aggs[f"{m}_mean"] = (m, "mean")
-        aggs[f"{m}_std"] = (m, "std")
-    if "real_vs_real_W1" in frame.columns:
-        aggs["real_vs_real_W1_mean"] = ("real_vs_real_W1", "mean")
-    return frame.groupby(["D", "prediction"], as_index=False).agg(**aggs)
+    extra = {"real_vs_real_W1_mean": "real_vs_real_W1"} if "real_vs_real_W1" in frame.columns else None
+    return _aggregate_stat_columns(frame, ["D", "prediction"], present, extra_aggs=extra)
 
 
 def _metric_rows_from_records(results):
     quality_rows, group_rows, history_rows, per_t_rows, sv_rows = [], {}, [], [], []
     for (seed, D, pred), record in sorted(results.items()):
-        quality_rows.append(dict(seed=seed, D=D, prediction=pred, steps=record["step"], **record["metrics"]))
-        group_rows[(seed, D)] = record["group"]
+        group = record["group"]
+        train_sec = group.get("train_elapsed_seconds")
+        param_count = record["metrics"].get("parameter_count")
+        if param_count is None and "model_state_dict" in record:
+            param_count = state_dict_parameter_count(record["model_state_dict"])
+        row = dict(
+            seed=seed,
+            D=D,
+            prediction=pred,
+            steps=record["step"],
+            **record["metrics"],
+        )
+        if param_count is not None:
+            row["parameter_count"] = param_count
+        row["elapsed_seconds"] = group.get("elapsed_seconds", math.nan)
+        row["train_elapsed_seconds"] = float(train_sec) if train_sec is not None else math.nan
+        quality_rows.append(row)
+        group_rows[(seed, D)] = dict(
+            group,
+            train_elapsed_seconds=(float(train_sec) if train_sec is not None else math.nan),
+        )
         for kind in ("train", "val", "grad_norm"):
             for step, value in record["histories"].get(kind, []):
                 history_rows.append(dict(seed=seed, D=D, prediction=pred, kind=kind, step=step, loss=value))
-        for row in record.get("per_timestep", []):
-            per_t_rows.append(dict(seed=seed, D=D, prediction=pred, steps=record["step"], **row))
+        for pt_row in record.get("per_timestep", []):
+            per_t_rows.append(dict(seed=seed, D=D, prediction=pred, steps=record["step"], **pt_row))
         spectrum = record.get("singular_values")
         if spectrum:
             sv = spectrum.get("singular_values", [])
@@ -173,7 +364,18 @@ def build_reports(config, results, milestone_results=None):
     )
     groups = pd.DataFrame(
         list(group_rows.values()),
-        columns=["seed", "D", "elapsed_seconds", "peak_gpu_mb", "mode", "compiled", "microbatch", "fused", "device"],
+        columns=[
+            "seed",
+            "D",
+            "elapsed_seconds",
+            "train_elapsed_seconds",
+            "peak_gpu_mb",
+            "mode",
+            "compiled",
+            "microbatch",
+            "fused",
+            "device",
+        ],
     )
 
     coverage_rows = []

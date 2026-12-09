@@ -12,6 +12,7 @@ E0_NOTEBOOK = TOY_DIR / "e0_spiral_experiment.ipynb"
 E1_NOTEBOOK = TOY_DIR / "e1_fourier_experiment.ipynb"
 E2_NOTEBOOK = TOY_DIR / "e2_residual_experiment.ipynb"
 E2I_NOTEBOOK = TOY_DIR / "e2_intrinsic_dim_experiment.ipynb"
+E3_NOTEBOOK = TOY_DIR / "e3_capacity_experiment.ipynb"
 
 
 def _run_notebook(notebook_path: Path, monkeypatch, *, transform_settings=None, after_settings=None):
@@ -286,3 +287,82 @@ def test_standardized_e2_intrinsic_notebook(tmp_path, monkeypatch):
     )
     assert (resample_dir / "samples.pt").is_file()
     assert (resample_dir / "samples.png").is_file()
+
+
+def test_standardized_e3_notebook(tmp_path, monkeypatch):
+    def override_e3(ns):
+        tiny_kw = dict(
+            dimensions=(32,),
+            seeds=(42,),
+            steps=2,
+            batch_size=4,
+            val_samples=8,
+            test_samples=8,
+            generated_samples=8,
+            eval_batch_size=4,
+            log_every=1,
+            checkpoint_every=1,
+            milestone_steps=(2,),
+            denoising_eval_times=(0.5,),
+            sampling_steps=2,
+            device="cpu",
+            benchmark_warmup=0,
+            benchmark_steps=1,
+            benchmark_repeats=1,
+        )
+        ns["RESULTS_BASE"] = tmp_path
+        ns["E1_ROOT"] = tmp_path / "e1_fourier"
+        ns["E2_ROOT"] = tmp_path / "e2_intrinsic_dim"
+        ns["E3A_ROOT"] = tmp_path / "e3a"
+        ns["E3B_ROOT"] = tmp_path / "e3b"
+        ns["E3C_ROOT"] = tmp_path / "e3c"
+        ns["E3C_FE_ROOT"] = tmp_path / "e3c_fe"
+        ns["E3_CONV_ROOT"] = tmp_path / "e3_conv"
+        ns["E3_CONV_RESUME_STEP"] = 2
+
+        # Re-build cleanly with harmonics=(1, 8) since D=32 requires 2*K <= 32.
+        from toy_experiments.run_experiments import build_e3_convergence_configs, build_e3a_configs, build_e3b_configs, build_e3c_configs
+        ns["E3A_CONFIGS"] = build_e3a_configs(
+            harmonics=(1, 8), widths=(16, 32), output_root=ns["E3A_ROOT"], **tiny_kw
+        )
+        ns["E3B_CONFIGS"] = build_e3b_configs(
+            intrinsic_dims=(1, 4), widths=(16, 32), harmonics=8, output_root=ns["E3B_ROOT"], **tiny_kw
+        )
+        ns["E3C_CONFIGS"] = build_e3c_configs(
+            dimensions=(32, 64), ratios=(1.0, 2.0), harmonics=8, output_root=ns["E3C_ROOT"],
+            **{k: v for k, v in tiny_kw.items() if k != "dimensions"},
+        )
+        ns["E3C_FE_CONFIGS"] = build_e3c_configs(
+            dimensions=(32, 64), ratios=(1.0, 2.0), harmonics=8, signal_normalization="fixed_energy",
+            target_signal_energy=512.0, output_root=ns["E3C_FE_ROOT"],
+            **{k: v for k, v in tiny_kw.items() if k != "dimensions"},
+        )
+        ns["E3_CONV_CONFIGS"] = build_e3_convergence_configs(
+            e3a_pairs=((8, 32),),
+            e3b_pairs=((4, 32),),
+            e3b_harmonics=8,
+            output_root=ns["E3_CONV_ROOT"],
+            **{k: v for k, v in tiny_kw.items() if k not in ("steps", "milestone_steps")},
+            steps=4,
+            milestone_steps=(2, 3, 4),
+        )
+
+    ns = _run_notebook(
+        E3_NOTEBOOK,
+        monkeypatch,
+        transform_settings=lambda src: re.sub(r'^STAGE\s*=.*$', 'STAGE = "e3_smoke"', src, count=1, flags=re.MULTILINE),
+        after_settings=override_e3,
+    )
+    assert ns["e3a_output"]["exit_code"] == 0
+    assert ns["e3b_output"]["exit_code"] == 0
+    assert ns["e3c_output"]["exit_code"] == 0
+    assert ns["e3c_fe_output"]["exit_code"] == 0
+    assert ns["e3_conv_output"]["exit_code"] == 0
+    assert ns["e3b_output"]["reuse_summary"]["reused_external_runs"] == 4
+    assert ns["e3_conv_output"]["resume_sources"][str(("e3a", 8, 32))]["seed_42_D_32"]["status"] == "resumed_from_step_2"
+    assert (tmp_path / "e3a" / "sweep_interaction_penalties.csv").is_file()
+    assert (tmp_path / "e3b" / "sweep_interaction_contrasts.csv").is_file()
+    assert (tmp_path / "e3a" / "figures" / "e3a_heatmaps_r_h.png").is_file()
+    assert (tmp_path / "e3b" / "figures" / "e3b_heatmaps_d_h.png").is_file()
+    assert (tmp_path / "e3c" / "figures" / "e3c_normalization_comparison.png").is_file()
+    assert (tmp_path / "e3_conv" / "figures" / "e3_convergence_40k.png").is_file()
