@@ -59,3 +59,4 @@ sample_grid.png
 /results/*
 !/results/README.md
 /archives/
+/notebooks/**/results/
