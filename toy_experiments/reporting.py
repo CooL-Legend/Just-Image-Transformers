@@ -8,6 +8,83 @@ import pandas as pd
 from .checkpoints import atomic_json, load_artifact
 from .config import quality_metric
 
+DEFAULT_PAIRED_METRICS = (
+    "heldout_velocity_mse",
+    "converted_x_nmse",
+    "sliced_W1_features",
+    "in_subspace_mse",
+    "gen_normalized_orthogonal_residual_energy",
+)
+
+
+def paired_seed_gaps(
+    quality_df: pd.DataFrame,
+    group_cols=("d", "D"),
+    *,
+    metrics=DEFAULT_PAIRED_METRICS,
+):
+    """Compute per-seed paired differences (v-x = x-pred advantage, x-v) and ratios across targets."""
+    active_groups = [col for col in group_cols if col in quality_df.columns]
+    present = [m for m in metrics if m in quality_df.columns]
+    columns = ["seed", *active_groups]
+    for m in present:
+        columns.extend([f"{m}_x_pred", f"{m}_v_pred", f"{m}_v_minus_x", f"{m}_x_minus_v", f"{m}_v_over_x"])
+    if quality_df.empty or not present or "prediction" not in quality_df.columns:
+        return pd.DataFrame(columns=columns)
+
+    key_cols = ["seed", *active_groups]
+    x_df = quality_df[quality_df["prediction"] == "x-pred"].set_index(key_cols)
+    v_df = quality_df[quality_df["prediction"] == "v-pred"].set_index(key_cols)
+    common = x_df.index.intersection(v_df.index)
+    if len(common) == 0:
+        return pd.DataFrame(columns=columns)
+
+    x_sub = x_df.loc[common]
+    v_sub = v_df.loc[common]
+    out = x_sub[[]].reset_index()
+    for m in present:
+        x_val = pd.to_numeric(x_sub[m], errors="coerce").to_numpy()
+        v_val = pd.to_numeric(v_sub[m], errors="coerce").to_numpy()
+        out[f"{m}_x_pred"] = x_val
+        out[f"{m}_v_pred"] = v_val
+        out[f"{m}_v_minus_x"] = v_val - x_val
+        out[f"{m}_x_minus_v"] = x_val - v_val
+        out[f"{m}_v_over_x"] = v_val / pd.Series(x_val).clip(lower=1e-12).to_numpy()
+    return out.sort_values([*active_groups, "seed"]).reset_index(drop=True)
+
+
+def paired_prediction_gaps(
+    quality_df: pd.DataFrame,
+    group_cols=("d", "D"),
+    *,
+    metrics=DEFAULT_PAIRED_METRICS,
+):
+    """Aggregate per-seed paired x-vs-v gaps (positive v_minus_x indicates x-pred advantage)."""
+    per_seed = paired_seed_gaps(quality_df, group_cols=group_cols, metrics=metrics)
+    active_groups = [col for col in group_cols if col in quality_df.columns]
+    present = [m for m in metrics if m in quality_df.columns]
+    stat_cols = [
+        f"{m}_{suffix}"
+        for m in present
+        for suffix in ("x_pred", "v_pred", "v_minus_x", "x_minus_v", "v_over_x")
+    ]
+    columns = [*active_groups, "seed_count"]
+    for col in stat_cols:
+        columns.extend([f"{col}_mean", f"{col}_std"])
+    if per_seed.empty:
+        return pd.DataFrame(columns=columns)
+
+    aggs = {"seed_count": ("seed", "nunique")}
+    for col in stat_cols:
+        aggs[f"{col}_mean"] = (col, "mean")
+        aggs[f"{col}_std"] = (col, "std")
+    return (
+        per_seed.groupby(active_groups, as_index=False)
+        .agg(**aggs)
+        .sort_values(active_groups)
+        .reset_index(drop=True)
+    )
+
 
 def aggregate_quality(frame, metric="sliced_W1_2d"):
     base_metrics = [
@@ -83,9 +160,8 @@ def _metric_rows_from_records(results):
     return quality_rows, group_rows, history_rows, per_t_rows, sv_rows
 
 
-def export_reports(config, results, milestone_results=None):
-    root = Path(config.output_dir)
-    root.mkdir(parents=True, exist_ok=True)
+def build_reports(config, results, milestone_results=None):
+    """Build quality, summary, history, spectral, coverage, and milestone DataFrames in memory."""
     quality_rows, group_rows, history_rows, per_t_rows, sv_rows = _metric_rows_from_records(results)
     metric = quality_metric(config)
 
@@ -162,6 +238,13 @@ def export_reports(config, results, milestone_results=None):
         singular_values=singular_values,
         milestones=milestones,
     )
+    return tables, full_seeds
+
+
+def export_reports(config, results, milestone_results=None):
+    root = Path(config.output_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    tables, full_seeds = build_reports(config, results, milestone_results=milestone_results)
     for name, table in tables.items():
         temp = root / f"{name}.tmp.csv"
         table.to_csv(temp, index=False)

@@ -2,7 +2,7 @@
 
 import torch
 
-from .config import PRED_TYPES, SEED, SweepConfig, feature_dimension
+from .config import PRED_TYPES, SEED, TARGET_OPTIMAL_SKIP_SIGNS, SweepConfig, feature_dimension
 from .data import make_projection, sample_observations
 from .losses import sample_t
 from .model import Model
@@ -76,6 +76,11 @@ def run_experiment(
         output_init=config.output_init,
         bias_init=config.bias_init,
         init_generator=init_gen,
+        skip_mode=config.skip_mode,
+        skip_hidden_dim=config.skip_hidden_dim,
+        skip_init=config.skip_init,
+        skip_denominator_eps=config.sampling_denominator_eps,
+        skip_sign=(TARGET_OPTIMAL_SKIP_SIGNS[pred_type] if config.skip_mode == "target_optimal_t" else 0.0),
     ).to(device, dtype=torch.float32)
     optimizer = torch.optim.Adam(
         model.parameters(), lr=lr, weight_decay=weight_decay, betas=tuple(config.betas)

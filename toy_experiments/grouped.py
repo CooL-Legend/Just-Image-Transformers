@@ -9,6 +9,7 @@ from torch.func import functional_call, stack_module_state
 
 from .config import (
     SEED,
+    TARGET_OPTIMAL_SKIP_SIGNS,
     apply_config,
     feature_dimension,
     hardware_info,
@@ -76,6 +77,9 @@ def get_forward(base_model, D, config, mode, compiled):
         config.hidden_dim,
         config.hidden_layers,
         config.activation,
+        config.skip_mode,
+        config.skip_hidden_dim if config.skip_mode == "learned_t" else None,
+        config.sampling_denominator_eps if config.skip_mode in ("neg_inv_1mt", "target_optimal_t") else None,
         len(config.prediction_types),
     )
     if key not in _FORWARD_CACHE:
@@ -112,6 +116,10 @@ def _model_kwargs(config):
         hidden_init=config.hidden_init,
         output_init=config.output_init,
         bias_init=config.bias_init,
+        skip_mode=config.skip_mode,
+        skip_hidden_dim=config.skip_hidden_dim,
+        skip_init=config.skip_init,
+        skip_denominator_eps=config.sampling_denominator_eps,
     )
 
 
@@ -158,6 +166,9 @@ class GroupTrainer:
             self.val_generator = make_generator(stream_seed(seed, "val", D), device=config.device)
 
         models = [copy.deepcopy(template) for _ in self.pred_types]
+        if config.skip_mode == "target_optimal_t":
+            for model, pred in zip(models, self.pred_types):
+                model.skip_sign.fill_(TARGET_OPTIMAL_SKIP_SIGNS[pred])
         self.params, self.buffers = stack_module_state(models)
         self.forward = get_forward(template, D, config, self.plan["mode"], self.plan["compiled"])
         self.forward_eval = get_forward(template, D, config, self.plan["mode"], False)

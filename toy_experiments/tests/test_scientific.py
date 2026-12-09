@@ -3,11 +3,19 @@
 import math
 from dataclasses import replace
 
+import matplotlib
+import pandas as pd
 import torch
+
+matplotlib.use("Agg")
 
 from toy_experiments.config import (
     E0_DIMENSIONS,
     E1_HARMONICS,
+    E2_INTRINSIC_DIMS,
+    E2_SKIP_MODES,
+    E2_TIME_SKIP_MODES,
+    TARGET_OPTIMAL_SKIP_SIGNS,
     SweepConfig,
     experiment_preset,
     signature,
@@ -21,7 +29,27 @@ from toy_experiments.metrics import (
     theoretical_rank_bounds,
 )
 from toy_experiments.model import Model
-from toy_experiments.run_experiments import stage_configs
+from toy_experiments.plotting import (
+    final_validation_losses,
+    plot_e0_clean_nmse_vs_timestep,
+    plot_e0_generation_metrics,
+    plot_e0_spiral_grid,
+    plot_e0_val_velocity_mse,
+    plot_e2_intrinsic_summary,
+    plot_e2_skip_coefficients,
+)
+from toy_experiments.reporting import paired_prediction_gaps
+from toy_experiments.run_experiments import (
+    build_e2_configs,
+    build_e2_intrinsic_configs,
+    combine_e2_outputs,
+    extend_e2_configs,
+    run_e2_intrinsic_sweep,
+    run_e2_sweep,
+    stage_configs,
+)
+from toy_experiments.sampling import resample_saved
+from toy_experiments.sweep import run_sweep
 
 
 def test_standardized_defaults_and_experiment_counts():
@@ -229,3 +257,270 @@ def test_isolated_rng_streams_and_signature_step_invariance(tmp_path):
         rtol=1e-5,
         atol=1e-5,
     )
+
+
+def test_e0_report_plotting_helpers(tmp_path):
+    histories = pd.DataFrame(
+        [
+            {"seed": 42, "D": 2, "prediction": "x-pred", "kind": "train", "step": 1, "loss": 5.0},
+            {"seed": 42, "D": 2, "prediction": "x-pred", "kind": "val", "step": 1, "loss": 2.0},
+            {"seed": 42, "D": 2, "prediction": "x-pred", "kind": "val", "step": 10, "loss": 1.5},
+            {"seed": 43, "D": 2, "prediction": "x-pred", "kind": "val", "step": 10, "loss": 1.7},
+            {"seed": 42, "D": 256, "prediction": "eps-pred", "kind": "val", "step": 10, "loss": 11.0},
+        ]
+    )
+    agg = final_validation_losses(histories)
+    row = agg[(agg["D"] == 2) & (agg["prediction"] == "x-pred")].iloc[0]
+    assert row["step_max"] == 10
+    assert row["seed_count"] == 2
+    assert math.isclose(row["val_loss_mean"], 1.6)
+
+    per_t = pd.DataFrame(
+        [
+            {"seed": s, "D": D, "prediction": pred, "t": t, "converted_x_nmse": val}
+            for s in (42, 43)
+            for D in (2, 16, 256)
+            for pred, base in (("x-pred", 0.1), ("v-pred", 0.3), ("eps-pred", 2.0))
+            for t in (0.1, 0.5, 0.9)
+            for val in (base * (1.0 - t) + (0.01 if s == 42 else 0.02),)
+        ]
+    )
+    summary = pd.DataFrame(
+        [
+            {
+                "D": D,
+                "prediction": pred,
+                "sliced_W1_2d_mean": 0.1 * D / 10.0,
+                "sliced_W1_2d_std": 0.02,
+                "real_vs_real_W1_mean": 0.02 * math.sqrt(D),
+                "off_plane_RMS_mean": 1e-8 if D == 2 else 0.2 * math.sqrt(D),
+                "off_plane_RMS_std": 1e-9 if D == 2 else 0.01,
+            }
+            for D in (2, 16, 256)
+            for pred in ("x-pred", "v-pred", "eps-pred")
+        ]
+    )
+    cfg = replace(experiment_preset("e0_spiral"), dimensions=(2, 16, 256), device="cpu", output_dir=str(tmp_path))
+    results = {
+        (42, D, pred): {"samples_2d": torch.randn(32, 2) * math.sqrt(D)}
+        for D in cfg.dimensions
+        for pred in cfg.prediction_types
+    }
+    fig_dir = tmp_path / "figures"
+    plot_e0_spiral_grid(results, cfg, seed=42, save_dir=fig_dir)
+    plot_e0_val_velocity_mse(histories, save_dir=fig_dir)
+    plot_e0_clean_nmse_vs_timestep(per_t, save_dir=fig_dir)
+    plot_e0_generation_metrics(summary, save_dir=fig_dir)
+    # Single D=2 edge case must also render cleanly without failing on empty D>2 subset.
+    plot_e0_generation_metrics(summary[summary["D"] == 2], save_dir=fig_dir, filename="fig4_d2_only.png")
+
+    for name in (
+        "figure_1_generated_spirals.png",
+        "figure_2_val_velocity_mse.png",
+        "figure_3_clean_nmse_vs_timestep.png",
+        "figure_4_wasserstein_and_off_subspace_rms.png",
+        "fig4_d2_only.png",
+    ):
+        assert (fig_dir / name).is_file()
+
+
+def test_skip_connection_variants_and_signature_compat(tmp_path):
+    base = SweepConfig(dimensions=(16,), device="cpu")
+    assert signature(base) == signature(replace(base, skip_mode="none"))
+    sigs = {
+        mode: signature(replace(base, skip_mode=mode))
+        for mode in ("none", "identity", "learned_t", "neg_inv_1mt", "target_optimal_t")
+    }
+    assert len(set(sigs.values())) == 5
+
+    e2_pilot = stage_configs("e2_pilot", output_root=tmp_path)["e2"]
+    e2_full = stage_configs("e2", output_root=tmp_path)["e2"]
+    assert tuple(e2_pilot.keys()) == E2_SKIP_MODES
+    assert sum(len(c.dimensions) * len(c.seeds) * len(c.prediction_types) for c in e2_pilot.values()) == 6
+    assert sum(len(c.dimensions) * len(c.seeds) * len(c.prediction_types) for c in e2_full.values()) == 30
+
+    z = torch.randn(5, 16)
+    t = torch.tensor([0.1, 0.3, 0.5, 0.8, 0.99])
+    models = {
+        mode: Model(16, skip_mode=mode, init_generator=torch.Generator(device="cpu").manual_seed(7))
+        for mode in ("none", "identity", "learned_t", "neg_inv_1mt")
+    }
+    models["target_optimal_v"] = Model(
+        16,
+        skip_mode="target_optimal_t",
+        skip_sign=TARGET_OPTIMAL_SKIP_SIGNS["v-pred"],
+        skip_denominator_eps=0.05,
+        init_generator=torch.Generator(device="cpu").manual_seed(7),
+    )
+    models["target_optimal_eps"] = Model(
+        16,
+        skip_mode="target_optimal_t",
+        skip_sign=TARGET_OPTIMAL_SKIP_SIGNS["eps-pred"],
+        skip_denominator_eps=0.05,
+        init_generator=torch.Generator(device="cpu").manual_seed(7),
+    )
+    models["target_optimal_x"] = Model(
+        16,
+        skip_mode="target_optimal_t",
+        skip_sign=TARGET_OPTIMAL_SKIP_SIGNS["x-pred"],
+        skip_denominator_eps=0.05,
+        init_generator=torch.Generator(device="cpu").manual_seed(7),
+    )
+    for key in ("identity", "learned_t", "neg_inv_1mt", "target_optimal_v", "target_optimal_eps", "target_optimal_x"):
+        for p_base, p_skip in zip(models["none"].net.parameters(), models[key].net.parameters()):
+            torch.testing.assert_close(p_base, p_skip, rtol=0, atol=0)
+    with torch.no_grad():
+        g_out = models["none"](z, t)
+        torch.testing.assert_close(models["identity"](z, t), g_out + z, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(models["learned_t"](z, t), g_out + z, rtol=1e-6, atol=1e-6)
+        inv_1mt = 1.0 / (1.0 - t[:, None]).clamp_min(0.05)
+        assert math.isclose(inv_1mt[-1, 0].item(), 20.0, rel_tol=1e-5)
+        torch.testing.assert_close(models["neg_inv_1mt"](z, t), g_out - z * inv_1mt, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(models["target_optimal_v"](z, t), g_out - z * inv_1mt, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(models["target_optimal_eps"](z, t), g_out + z * inv_1mt, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(models["target_optimal_x"](z, t), g_out, rtol=1e-6, atol=1e-6)
+        assert len(output_weight_spectrum(models["learned_t"], torch.eye(16, 2))["singular_values"]) == 16
+
+    cfgs = build_e2_configs(
+        skip_modes=("none", "identity"),
+        dimensions=(16,),
+        seeds=(42,),
+        steps=2,
+        batch_size=4,
+        val_samples=8,
+        test_samples=8,
+        generated_samples=8,
+        eval_batch_size=8,
+        denoising_eval_times=(0.5, 0.99),
+        milestone_steps=(),
+        sampling_steps=2,
+        log_every=1,
+        checkpoint_every=1,
+        benchmark_warmup=0,
+        benchmark_steps=1,
+        benchmark_repeats=1,
+        device="cpu",
+        output_root=tmp_path / "e2_skip",
+    )
+    time_cfgs = extend_e2_configs(cfgs, skip_modes=E2_TIME_SKIP_MODES)
+    assert tuple(time_cfgs.keys()) == E2_TIME_SKIP_MODES
+    assert time_cfgs["learned_t"].steps == 2
+
+    base_out = run_e2_sweep(cfgs, tmp_path / "e2_skip", csv_prefix="sweep")
+    time_out = run_e2_sweep(time_cfgs, tmp_path / "e2_skip", csv_prefix="time_sweep")
+    combined = combine_e2_outputs(base_out, time_out, output_root=tmp_path / "e2_skip")
+
+    for mode, cfg in {**cfgs, **time_cfgs}.items():
+        out = combined["outputs"][mode]
+        result_file = tmp_path / "e2_skip" / f"skip_{mode}" / "seed_42" / "dimension_16" / "result.pt"
+        for pred in cfg.prediction_types:
+            rec = out["results"][(42, 16, pred)]
+            draws = resample_saved(result_file, pred, seed=42, num_samples=8, num_steps=2)
+            torch.testing.assert_close(draws["samples_D"], rec["samples_D"], rtol=0, atol=0)
+        if mode == "learned_t":
+            # Verify learned_t updates skip_net weights away from the initial identity state.
+            bias_v = out["results"][(42, 16, "v-pred")]["model_state_dict"]["skip_net.2.bias"].item()
+            assert not math.isclose(bias_v, 1.0, abs_tol=1e-7)
+
+    per_t = combined["per_timestep"]
+    assert set(per_t["skip_mode"]) == {"none", "identity", "learned_t", "target_optimal_t"}
+    assert "skip_coeff" in per_t.columns
+    for pred, expected_05, expected_99 in (("x-pred", 0.0, 0.0), ("v-pred", -2.0, -20.0), ("eps-pred", 2.0, 20.0)):
+        sub = per_t[(per_t["skip_mode"] == "target_optimal_t") & (per_t["prediction"] == pred)].set_index("t")
+        assert math.isclose(sub.loc[0.5, "skip_coeff"], expected_05, rel_tol=1e-6, abs_tol=1e-6)
+        assert math.isclose(sub.loc[0.99, "skip_coeff"], expected_99, rel_tol=1e-5, abs_tol=1e-5)
+    assert (per_t.loc[per_t["skip_mode"] == "none", "skip_coeff"] == 0.0).all()
+    assert (per_t.loc[per_t["skip_mode"] == "identity", "skip_coeff"] == 1.0).all()
+
+    plot_e2_skip_coefficients(per_t, save_dir=tmp_path / "e2_skip" / "figures")
+    assert (tmp_path / "e2_skip" / "figures" / "e2_learned_skip_coeffs.png").is_file()
+
+
+def test_e2_intrinsic_dim_reuse_and_paired_gaps(tmp_path):
+    e2i_full = stage_configs("e2_intrinsic", output_root=tmp_path)["e2_intrinsic"]
+    e2i_pilot = stage_configs("e2_intrinsic_pilot", output_root=tmp_path)["e2_intrinsic"]
+    e2i_conv = stage_configs("e2_intrinsic_convergence", output_root=tmp_path)["e2_intrinsic"]
+    assert tuple(e2i_full.keys()) == E2_INTRINSIC_DIMS
+    assert sum(len(c.dimensions) * len(c.seeds) * len(c.prediction_types) for c in e2i_full.values()) == 70
+    assert sum(len(c.dimensions) * len(c.seeds) * len(c.prediction_types) for d, c in e2i_full.items() if d > 1) == 60
+    assert sum(len(c.dimensions) * len(c.seeds) * len(c.prediction_types) for c in e2i_pilot.values()) == 6
+    assert tuple(e2i_conv.keys()) == (1, 64) and e2i_conv[64].steps == 40000
+    assert "e2_intrinsic" in stage_configs("smoke", output_root=tmp_path)
+    assert "e2_intrinsic" in stage_configs("convergence", output_root=tmp_path)
+
+    # Verify paired_prediction_gaps computes v - x (positive = x-pred advantage) and x - v across matched seeds.
+    synthetic_quality = pd.DataFrame(
+        [
+            {"d": 1, "D": 64, "seed": 42, "prediction": "x-pred", "heldout_velocity_mse": 0.2, "converted_x_nmse": 0.1},
+            {"d": 1, "D": 64, "seed": 42, "prediction": "v-pred", "heldout_velocity_mse": 0.8, "converted_x_nmse": 0.5},
+            {"d": 1, "D": 64, "seed": 43, "prediction": "x-pred", "heldout_velocity_mse": 0.4, "converted_x_nmse": 0.2},
+            {"d": 1, "D": 64, "seed": 43, "prediction": "v-pred", "heldout_velocity_mse": 1.2, "converted_x_nmse": 0.8},
+            {"d": 4, "D": 64, "seed": 42, "prediction": "x-pred", "heldout_velocity_mse": 0.6, "converted_x_nmse": 0.3},
+        ]
+    )
+    gaps = paired_prediction_gaps(synthetic_quality)
+    assert list(gaps["d"]) == [1]
+    row = gaps.iloc[0]
+    assert row["seed_count"] == 2
+    assert math.isclose(row["heldout_velocity_mse_v_minus_x_mean"], 0.7)
+    assert math.isclose(row["heldout_velocity_mse_x_minus_v_mean"], -0.7)
+    assert math.isclose(row["converted_x_nmse_v_minus_x_mean"], 0.5)
+
+    # Verify read-only E1 baseline reuse leaves source files untouched while combining d=1 and d=4.
+    e1_k16_dir = tmp_path / "e1_src" / "K_16"
+    tiny_kw = dict(
+        dimensions=(64,),
+        seeds=(42,),
+        steps=2,
+        batch_size=4,
+        val_samples=8,
+        test_samples=8,
+        generated_samples=8,
+        eval_batch_size=8,
+        denoising_eval_times=(0.5,),
+        milestone_steps=(2,),
+        sampling_steps=2,
+        log_every=1,
+        checkpoint_every=1,
+        benchmark_warmup=0,
+        benchmark_steps=1,
+        benchmark_repeats=1,
+        device="cpu",
+    )
+    e1_cfg = replace(experiment_preset("e1_fourier"), harmonics=16, output_dir=str(e1_k16_dir), **tiny_kw)
+    run_sweep(e1_cfg)
+    before_mtimes = {p.relative_to(e1_k16_dir): p.stat().st_mtime_ns for p in e1_k16_dir.rglob("*") if p.is_file()}
+
+    cfgs = build_e2_intrinsic_configs(
+        intrinsic_dims=(1, 4),
+        harmonics=16,
+        output_root=tmp_path / "e2_intrinsic",
+        **tiny_kw,
+    )
+    assert signature(e1_cfg) == signature(cfgs[1])
+    out = run_e2_intrinsic_sweep(cfgs, tmp_path / "e2_intrinsic", e1_source_dir=e1_k16_dir)
+    after_mtimes = {p.relative_to(e1_k16_dir): p.stat().st_mtime_ns for p in e1_k16_dir.rglob("*") if p.is_file()}
+
+    assert out["reused_sources"] == {1: e1_k16_dir}
+    assert after_mtimes == before_mtimes
+    assert not (tmp_path / "e2_intrinsic" / "d_1").exists()
+    assert out["coverage"]["status"].eq("complete").all()
+    assert set(out["quality"]["d"]) == {1, 4}
+    assert set(out["paired_gaps"]["d"]) == {1, 4}
+    assert (tmp_path / "e2_intrinsic" / "sweep_paired_gaps.csv").is_file()
+
+    fig_dir = tmp_path / "e2_intrinsic" / "figures"
+    plot_e2_intrinsic_summary(
+        out["summary"],
+        paired_gaps_df=out["paired_gaps"],
+        per_t_df=out["per_timestep"],
+        save_dir=fig_dir,
+        D=64,
+        harmonics=16,
+    )
+    for fig_name in (
+        "e2_intrinsic_primary_gaps.png",
+        "e2_intrinsic_scaling.png",
+        "e2_intrinsic_per_timestep_nmse.png",
+    ):
+        assert (fig_dir / fig_name).is_file()

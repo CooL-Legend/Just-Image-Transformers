@@ -139,6 +139,8 @@ def resample_saved(path, prediction, *, seed, num_points=None, num_samples=None,
 
     sample_count = num_samples if num_samples is not None else (num_points if num_points is not None else default_samples)
     steps = num_steps if num_steps is not None else default_steps
+    if model_settings.get("skip_mode") in ("neg_inv_1mt", "target_optimal_t"):
+        model_settings.setdefault("skip_denominator_eps", denominator_eps)
     with torch.device("meta"):
         model = Model(D, **model_settings)
     model.load_state_dict(weights, assign=True)

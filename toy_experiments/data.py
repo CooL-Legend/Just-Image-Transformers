@@ -85,8 +85,17 @@ def _sample_raw_features(
 ):
     config = config or SweepConfig()
     if config.distribution == "fourier":
-        u = 2 * math.pi * torch.rand(shape, device=device, generator=generator)
-        return fourier_features(u, config.harmonics)
+        latent_dim = config.fourier_latent_dim
+        if latent_dim == 1:
+            u = 2 * math.pi * torch.rand(shape, device=device, generator=generator)
+            return fourier_features(u, config.harmonics)
+        u = 2 * math.pi * torch.rand((*shape, latent_dim), device=device, generator=generator)
+        return fourier_features(
+            u,
+            config.harmonics,
+            latent_dim=latent_dim,
+            grouping=config.fourier_grouping,
+        )
     if config.distribution == "swiss_roll":
         turns = config.turns if turns is None else turns
         noise_std = config.noise_std if noise_std is None else noise_std
@@ -166,12 +175,32 @@ def sample_observations(num_samples: int, P: torch.Tensor, device: str = "cpu", 
     return features, features @ P.to(device).T
 
 
-def fourier_features(u, K):
-    """Interleaved cosine/sine coordinates, with unit Euclidean norm."""
+def fourier_group_indices(K: int, latent_dim: int = 1, grouping: str = "contiguous", *, device="cpu"):
+    """Assign each harmonic k in 0..K-1 to one of latent_dim independent latent variables."""
+    if type(K) is not int or K < 1:
+        raise ValueError("K must be a positive integer")
+    if type(latent_dim) is not int or not 1 <= latent_dim <= K:
+        raise ValueError("latent_dim must be an integer in [1, K]")
+    idx = torch.arange(K, device=device)
+    if grouping == "contiguous":
+        return (idx * latent_dim) // K
+    if grouping == "interleaved":
+        return idx % latent_dim
+    raise ValueError(f"Unknown Fourier grouping {grouping!r}")
+
+
+def fourier_features(u, K, *, latent_dim: int | None = None, grouping: str = "contiguous"):
+    """Interleaved cosine/sine coordinates, with unit Euclidean norm across 1 or d latents."""
     if type(K) is not int or K < 1:
         raise ValueError("K must be a positive integer")
     frequencies = torch.arange(1, K + 1, device=u.device, dtype=u.dtype)
-    angles = u[..., None] * frequencies
+    if latent_dim is None:
+        angles = u[..., None] * frequencies
+    else:
+        if u.ndim < 1 or u.shape[-1] != latent_dim:
+            raise ValueError(f"Expected trailing latent axis of size {latent_dim}, got shape {tuple(u.shape)}")
+        group_idx = fourier_group_indices(K, latent_dim, grouping, device=u.device)
+        angles = u[..., group_idx] * frequencies
     return torch.stack((angles.cos(), angles.sin()), dim=-1).flatten(start_dim=-2) / math.sqrt(K)
 
 

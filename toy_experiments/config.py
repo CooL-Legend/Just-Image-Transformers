@@ -17,9 +17,15 @@ PIPELINE_VERSION = 2
 D_LIST = [2, 4, 8, 16, 128, 256, 512]
 E0_DIMENSIONS = (2, 8, 16, 64, 128, 256, 512)
 E1_HARMONICS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+E2_INTRINSIC_DIMS = (1, 2, 4, 8, 16, 32, 64)
+FOURIER_GROUPINGS = ("contiguous", "interleaved")
 PRED_TYPES = ["x-pred", "eps-pred", "v-pred"]
 STANDARD_PRED_TYPES = ("x-pred", "v-pred", "eps-pred")
 E1_PRED_TYPES = ("x-pred", "v-pred")
+SKIP_MODES = ("none", "identity", "learned_t", "neg_inv_1mt", "target_optimal_t")
+E2_SKIP_MODES = ("none", "identity")
+E2_TIME_SKIP_MODES = ("learned_t", "target_optimal_t")
+TARGET_OPTIMAL_SKIP_SIGNS = {"x-pred": 0.0, "v-pred": -1.0, "eps-pred": 1.0}
 SEEDS = [42, 43, 44, 45, 46]
 SEED = 42
 T_START = 0.001
@@ -52,6 +58,9 @@ class SweepConfig:
     hidden_init: str = "kaiming_uniform"
     output_init: str = "xavier_uniform"
     bias_init: str = "zeros"
+    skip_mode: str = "none"
+    skip_hidden_dim: int = 32
+    skip_init: str = "identity"
     lr: float = 2e-4
     betas: tuple = (beta1, beta2)
     weight_decay: float = 0.0
@@ -89,6 +98,8 @@ class SweepConfig:
     components: int = 8
     component_std: float = 0.12
     harmonics: int = 8
+    fourier_latent_dim: int = 1
+    fourier_grouping: str = "contiguous"
     intrinsic_dim: int = 2
     swiss_roll_start_angle: float = 1.5 * math.pi
     swiss_roll_inner_radius: float = 1.5 * math.pi
@@ -146,6 +157,16 @@ def experiment_preset(name="e0_spiral"):
         "e0_pilot": dict(dimensions=(2, 256, 512), seeds=(SEED,), distribution="spiral", prediction_types=STANDARD_PRED_TYPES),
         "e1_fourier": dict(dimensions=(512,), distribution="fourier", harmonics=8, prediction_types=E1_PRED_TYPES),
         "e1_pilot": dict(dimensions=(512,), seeds=(SEED,), distribution="fourier", harmonics=8, prediction_types=E1_PRED_TYPES),
+        "e2_intrinsic_dim": dict(
+            dimensions=(512,),
+            distribution="fourier",
+            harmonics=64,
+            fourier_latent_dim=1,
+            fourier_grouping="contiguous",
+            prediction_types=E1_PRED_TYPES,
+        ),
+        "e2_residual": dict(dimensions=(512,), distribution="spiral", prediction_types=STANDARD_PRED_TYPES, skip_mode="identity"),
+        "e2_pilot": dict(dimensions=(512,), seeds=(SEED,), distribution="spiral", prediction_types=STANDARD_PRED_TYPES, skip_mode="identity"),
         "quick_smoke": quick_smoke,
         "swiss_roll": dict(dimensions=(512,), distribution="swiss_roll", prediction_types=STANDARD_PRED_TYPES),
         "normal": dict(dimensions=(512,), distribution="normal"),
@@ -174,6 +195,10 @@ def _validate_distribution(config):
     if dist == "fourier":
         if not _is_pos_int(config.harmonics):
             raise ValueError("harmonics must be a positive integer")
+        if not _is_pos_int(config.fourier_latent_dim) or config.fourier_latent_dim > config.harmonics:
+            raise ValueError("fourier_latent_dim must be an integer in [1, harmonics]")
+        if config.fourier_grouping not in FOURIER_GROUPINGS:
+            raise ValueError(f"fourier_grouping must be one of {FOURIER_GROUPINGS}")
         if any(D < 2 * config.harmonics for D in config.dimensions):
             raise ValueError("Fourier embeddings require D >= 2*harmonics")
     if dist in ("spiral", "mixture") and not (0 < config.radius < math.inf):
@@ -240,6 +265,12 @@ def validate_config(config):
         raise ValueError("Invalid output_init")
     if config.bias_init not in ("zeros", "pytorch_default"):
         raise ValueError("Invalid bias_init")
+    if config.skip_mode not in SKIP_MODES:
+        raise ValueError(f"skip_mode must be one of {SKIP_MODES}")
+    if not _is_pos_int(config.skip_hidden_dim):
+        raise ValueError("skip_hidden_dim must be a positive integer")
+    if config.skip_init not in ("identity", "zeros"):
+        raise ValueError("skip_init must be 'identity' or 'zeros'")
     if not math.isfinite(config.time_mu) or not (0.0 < config.time_sigma < math.inf):
         raise ValueError("Invalid logit-normal time parameters")
     if not (0.0 < config.t_min < config.t_max < 1.0):
@@ -278,9 +309,16 @@ def _distribution_settings(config):
     elif config.distribution == "normal":
         data = dict(version=3, distribution="normal", mean=list(config.mean), std=list(config.std))
     elif config.distribution == "fourier":
-        intrinsic_dim = 1
-        data = dict(version=4, distribution="fourier", harmonics=config.harmonics,
-                    dimensions_linear=2 * config.harmonics, normalization="1/sqrt(K)")
+        intrinsic_dim = config.fourier_latent_dim
+        data = dict(
+            version=4,
+            distribution="fourier",
+            harmonics=config.harmonics,
+            dimensions_linear=2 * config.harmonics,
+            normalization="1/sqrt(K)",
+        )
+        if config.fourier_latent_dim > 1:
+            data["fourier_grouping"] = config.fourier_grouping
     elif config.distribution == "swiss_roll":
         intrinsic_dim = config.intrinsic_dim
         data = dict(version=5, distribution="swiss_roll", turns=config.turns,
@@ -311,6 +349,20 @@ def scientific_settings(config):
 
     # v2 intentionally omits `steps` from the compatibility signature so constant-LR runs
     # can resume seamlessly from 20k to 40k steps as a convergence control.
+    model_settings = dict(
+        hidden_dim=config.hidden_dim,
+        hidden_layers=config.hidden_layers,
+        activation=config.activation,
+        hidden_init=config.hidden_init,
+        output_init=config.output_init,
+        bias_init=config.bias_init,
+    )
+    if config.skip_mode != "none":
+        # Omit default skip settings so baseline E0/E1 checkpoint signatures remain unchanged.
+        model_settings["skip_mode"] = config.skip_mode
+        if config.skip_mode == "learned_t":
+            model_settings["skip_hidden_dim"] = config.skip_hidden_dim
+            model_settings["skip_init"] = config.skip_init
     return dict(
         pipeline_version=config.pipeline_version,
         **data,
@@ -318,14 +370,7 @@ def scientific_settings(config):
         signal_normalization=config.signal_normalization,
         nested_projection=config.nested_projection,
         per_seed_projection=config.per_seed_projection,
-        model=dict(
-            hidden_dim=config.hidden_dim,
-            hidden_layers=config.hidden_layers,
-            activation=config.activation,
-            hidden_init=config.hidden_init,
-            output_init=config.output_init,
-            bias_init=config.bias_init,
-        ),
+        model=model_settings,
         dtype="float32-ieee",
         prediction_types=list(config.prediction_types),
         batch_size=config.batch_size,

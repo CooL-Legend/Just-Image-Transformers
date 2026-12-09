@@ -218,6 +218,7 @@ def per_timestep_denoising_metrics(
     """Evaluate denoising metrics and theoretical rank-h bounds across a fixed t grid."""
     D = x_true.shape[1]
     d_lin = P.shape[1]
+    param = next(model.parameters())
     rows = []
     for t_val in times:
         t_tensor = torch.full((x_true.shape[0],), float(t_val), dtype=x_true.dtype, device=x_true.device)
@@ -225,6 +226,10 @@ def per_timestep_denoising_metrics(
             model, x_true, noise, t_tensor, P, pred_type,
             batch_size=batch_size, denominator_eps=denominator_eps,
         )
+        if getattr(model, "skip_mode", "none") != "none" and hasattr(model, "skip_coeff"):
+            t_probe = t_tensor[:1].to(device=param.device, dtype=param.dtype)
+            z_probe = torch.zeros((1, D), dtype=param.dtype, device=param.device)
+            metrics["skip_coeff"] = float(model.skip_coeff(t_probe, z_probe).reshape(-1)[0].item())
         bound = _optimal_rank_h_bound(D, d_lin, hidden_dim, float(t_val), pred_type)
         rows.append({"t": float(t_val), **metrics, **bound})
     return rows
