@@ -18,6 +18,14 @@ D_LIST = [2, 4, 8, 16, 128, 256, 512]
 E0_DIMENSIONS = (2, 8, 16, 64, 128, 256, 512)
 E1_HARMONICS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 E2_INTRINSIC_DIMS = (1, 2, 4, 8, 16, 32, 64)
+E3A_HARMONICS = (1, 64, 128, 256)
+E3A_WIDTHS = (128, 256, 512, 1024)
+E3B_INTRINSIC_DIMS = (1, 8, 64)
+E3B_WIDTHS = (128, 256, 512, 1024)
+E3C_DIMENSIONS = (128, 256, 512)
+E3C_RATIOS = (0.5, 1.0, 2.0, 4.0)
+E3C_HARMONICS = 8
+E3_CONVERGENCE_MILESTONES = (5000, 10000, 20000, 30000, 40000)
 FOURIER_GROUPINGS = ("contiguous", "interleaved")
 PRED_TYPES = ["x-pred", "eps-pred", "v-pred"]
 STANDARD_PRED_TYPES = ("x-pred", "v-pred", "eps-pred")
@@ -70,6 +78,7 @@ class SweepConfig:
     t_max: float = 0.95
     t_range_mode: str = "reject"
     signal_normalization: str = "unit_average_variance"
+    target_signal_energy: float = 512.0
     nested_projection: bool = True
     per_seed_projection: bool = True
     log_every: int = 500
@@ -167,6 +176,31 @@ def experiment_preset(name="e0_spiral"):
         ),
         "e2_residual": dict(dimensions=(512,), distribution="spiral", prediction_types=STANDARD_PRED_TYPES, skip_mode="identity"),
         "e2_pilot": dict(dimensions=(512,), seeds=(SEED,), distribution="spiral", prediction_types=STANDARD_PRED_TYPES, skip_mode="identity"),
+        "e3a_rank_width": dict(
+            dimensions=(512,),
+            distribution="fourier",
+            harmonics=64,
+            fourier_latent_dim=1,
+            hidden_dim=256,
+            prediction_types=E1_PRED_TYPES,
+        ),
+        "e3b_intrinsic_width": dict(
+            dimensions=(512,),
+            distribution="fourier",
+            harmonics=64,
+            fourier_latent_dim=8,
+            fourier_grouping="contiguous",
+            hidden_dim=256,
+            prediction_types=E1_PRED_TYPES,
+        ),
+        "e3c_capacity_ratio": dict(
+            dimensions=(512,),
+            distribution="fourier",
+            harmonics=E3C_HARMONICS,
+            fourier_latent_dim=1,
+            hidden_dim=256,
+            prediction_types=E1_PRED_TYPES,
+        ),
         "quick_smoke": quick_smoke,
         "swiss_roll": dict(dimensions=(512,), distribution="swiss_roll", prediction_types=STANDARD_PRED_TYPES),
         "normal": dict(dimensions=(512,), distribution="normal"),
@@ -186,6 +220,19 @@ def experiment_preset(name="e0_spiral"):
 
 def _is_pos_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def width_for_ratio(D: int, ratio: float) -> int:
+    """Compute integer network width h from ambient dimension D and target ratio D / h."""
+    if not _is_pos_int(D):
+        raise ValueError(f"Ambient dimension D must be a positive integer, got {D!r}")
+    if isinstance(ratio, bool) or not math.isfinite(ratio) or ratio <= 0.0:
+        raise ValueError(f"Capacity ratio D/h must be positive and finite, got {ratio!r}")
+    width_float = D / float(ratio)
+    width = int(round(width_float))
+    if width < 1 or not math.isclose(width_float, float(width), rel_tol=1e-9, abs_tol=1e-9):
+        raise ValueError(f"D={D} divided by ratio={ratio} must yield an exact positive integer width")
+    return width
 
 
 def _validate_distribution(config):
@@ -277,8 +324,15 @@ def validate_config(config):
         raise ValueError("Require 0 < t_min < t_max < 1")
     if config.t_range_mode not in ("reject", "clamp", "unbounded"):
         raise ValueError("t_range_mode must be reject, clamp, or unbounded")
-    if config.signal_normalization not in ("unit_average_variance", "none"):
-        raise ValueError("signal_normalization must be unit_average_variance or none")
+    if config.signal_normalization not in ("unit_average_variance", "none", "fixed_energy"):
+        raise ValueError("signal_normalization must be unit_average_variance, fixed_energy, or none")
+    if config.signal_normalization == "fixed_energy":
+        if (
+            isinstance(config.target_signal_energy, bool)
+            or not math.isfinite(config.target_signal_energy)
+            or config.target_signal_energy <= 0.0
+        ):
+            raise ValueError("target_signal_energy must be positive and finite when signal_normalization='fixed_energy'")
     if not (0.0 <= config.sampling_t_start < 1.0) or not (0.0 < config.sampling_denominator_eps < 1.0):
         raise ValueError("Invalid sampler boundary parameters")
     if any(not (0.0 < t < 1.0) for t in config.denoising_eval_times):
@@ -363,7 +417,7 @@ def scientific_settings(config):
         if config.skip_mode == "learned_t":
             model_settings["skip_hidden_dim"] = config.skip_hidden_dim
             model_settings["skip_init"] = config.skip_init
-    return dict(
+    settings = dict(
         pipeline_version=config.pipeline_version,
         **data,
         dimensions_intrinsic=intrinsic_dim,
@@ -393,6 +447,9 @@ def scientific_settings(config):
         torch_version=torch.__version__,
         device_type=config.device.split(":")[0],
     )
+    if config.signal_normalization == "fixed_energy":
+        settings["target_signal_energy"] = float(config.target_signal_energy)
+    return settings
 
 
 def signature(config):

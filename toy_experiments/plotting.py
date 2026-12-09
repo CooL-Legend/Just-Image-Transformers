@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm, TwoSlopeNorm
 from matplotlib.figure import Figure
 from matplotlib.ticker import NullFormatter
 import numpy as np
@@ -1396,3 +1397,803 @@ def resample_and_plot(
     plt.close(fig)
     print(folder)
     return folder, draws
+
+
+def _extract_ci_or_std(df: pd.DataFrame, mean_col: str):
+    """Prefer 95% CI half-width when finite across >= 2 seeds, else fall back to std."""
+    ci_col = mean_col.replace("_mean", "_ci95_half")
+    std_col = mean_col.replace("_mean", "_std")
+    for col, label in ((ci_col, "mean ± 95% CI"), (std_col, "mean ± std")):
+        if col in df.columns:
+            arr = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=np.float64)
+            if np.isfinite(arr).any():
+                return np.nan_to_num(arr, nan=0.0), label
+    return None, "mean"
+
+
+def _set_exact_numeric_ticks(ax, values, *, log_x: bool = True, fmt=None):
+    ticks = sorted({float(v) for v in values if pd.notna(v)})
+    if log_x:
+        ax.set_xscale("log")
+    if ticks:
+        ax.set_xticks(ticks)
+        if fmt is None:
+            labels = [str(int(v)) if float(v).is_integer() else f"{v:g}" for v in ticks]
+        else:
+            labels = [fmt(v) for v in ticks]
+        ax.set_xticklabels(labels)
+    ax.xaxis.set_minor_formatter(NullFormatter())
+
+
+def _plot_e3_metric_grid(
+    summary_df: pd.DataFrame,
+    *,
+    x_col: str,
+    x_label: str,
+    facet_col: str,
+    facet_label_fn,
+    row_specs: list[dict],
+    title: str,
+    save_path: Path | None = None,
+    D: int = 512,
+    r_fn=None,
+):
+    """Plot rows=metrics x cols=facets with x-pred vs v-pred across x_col."""
+    if summary_df is None or summary_df.empty or facet_col not in summary_df.columns or x_col not in summary_df.columns:
+        return None
+    available_rows = [spec for spec in row_specs if spec["col"] in summary_df.columns]
+    if not available_rows:
+        return None
+    facets = sorted(summary_df[facet_col].dropna().unique())
+    if not facets:
+        return None
+    preds = _ordered_predictions(summary_df["prediction"].unique())
+    nrows, ncols = len(available_rows), len(facets)
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(3.9 * ncols, 3.0 * nrows), squeeze=False, sharex=True, layout="constrained"
+    )
+    err_note = "mean"
+    xs_all = sorted(summary_df[x_col].dropna().unique())
+
+    for col_idx, fval in enumerate(facets):
+        sub = summary_df[summary_df[facet_col] == fval]
+        for row_idx, spec in enumerate(available_rows):
+            ax = axes[row_idx, col_idx]
+            mcol = spec["col"]
+            is_log = spec.get("yscale") == "log"
+            y_vals = []
+            for idx_p, pred in enumerate(preds):
+                ordered = sub[(sub["prediction"] == pred) & sub[mcol].notna()].sort_values(x_col)
+                if ordered.empty:
+                    continue
+                y = pd.to_numeric(ordered[mcol], errors="coerce")
+                yerr, note = _extract_ci_or_std(ordered, mcol)
+                if note != "mean":
+                    err_note = note
+                y_vals.append(y)
+                _plot_log_series(
+                    ax,
+                    ordered[x_col],
+                    y,
+                    yerr=yerr,
+                    pred=pred,
+                    fallback_idx=idx_p,
+                    log_y=is_log,
+                    markersize=4.5,
+                    linewidth=1.7,
+                )
+            if not y_vals:
+                ax.text(0.5, 0.5, "N/A", transform=ax.transAxes, ha="center", va="center", color="0.45")
+            if "hline" in spec:
+                ax.axhline(spec["hline"], color="0.45", linestyle=":", linewidth=1.1, label=spec.get("hline_label"))
+            if "ref_fn" in spec:
+                ref_ys = [spec["ref_fn"](x, fval) for x in xs_all]
+                ax.plot(xs_all, ref_ys, color="0.4", linestyle=":", linewidth=1.2, label=spec.get("ref_label"))
+            if r_fn is not None and x_col == "h":
+                r_val = r_fn(fval)
+                if xs_all and min(xs_all) <= r_val <= max(xs_all):
+                    ax.axvline(r_val, color="0.35", linestyle="--", linewidth=1.0, label=f"h = r ({int(r_val)})")
+                if xs_all and min(xs_all) <= D <= max(xs_all) and D != r_val:
+                    ax.axvline(D, color="0.65", linestyle="-.", linewidth=1.0, label=f"h = D ({D})")
+            _set_exact_numeric_ticks(ax, xs_all, log_x=True)
+            if is_log and y_vals and any((s > 0).any() for s in y_vals):
+                ax.set_yscale("log")
+            if "ylim" in spec:
+                ax.set_ylim(*spec["ylim"])
+            if row_idx == 0:
+                ax.set_title(facet_label_fn(fval), fontsize=10.5)
+            if col_idx == 0:
+                ax.set_ylabel(spec["ylabel"], fontsize=9.5)
+            if row_idx == nrows - 1:
+                ax.set_xlabel(x_label, fontsize=9.5)
+            ax.grid(alpha=0.25)
+            if row_idx == 0 and col_idx == ncols - 1 or ("ref_fn" in spec and col_idx == ncols - 1) or (r_fn is not None and row_idx == 0):
+                handles, labels = ax.get_legend_handles_labels()
+                if handles:
+                    ax.legend(fontsize=7.2, loc="best")
+    fig.suptitle(f"{title} ({err_note})", fontsize=12)
+    _save_and_show(fig, save_path, dpi=180)
+    return fig
+
+
+def plot_e3_paired_gaps(
+    paired_gaps_df: pd.DataFrame,
+    *,
+    x_col: str,
+    x_label: str,
+    series_col: str,
+    series_label_fn,
+    title: str,
+    save_path: Path | None = None,
+):
+    """Plot paired (v-MSE - x-MSE) and (v-NMSE - x-NMSE) gaps with 95% CIs across x_col."""
+    if paired_gaps_df is None or paired_gaps_df.empty or x_col not in paired_gaps_df.columns:
+        return None
+    specs = [
+        ("heldout_velocity_mse_v_minus_x_mean", "Velocity MSE gap (v − x)", r"$\mathrm{MSE}_v - \mathrm{MSE}_x$ (positive = x-pred better)"),
+        ("converted_x_nmse_v_minus_x_mean", "Clean-data NMSE gap (v − x)", r"$\mathrm{NMSE}_v - \mathrm{NMSE}_x$ (positive = x-pred better)"),
+    ]
+    available = [(col, ttl, ylab) for col, ttl, ylab in specs if col in paired_gaps_df.columns]
+    if not available:
+        return None
+    series_vals = sorted(paired_gaps_df[series_col].dropna().unique())
+    palette = ("#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#d62728", "#8c564b")
+    markers = ("o", "s", "^", "D", "v", "P")
+    fig, axes = plt.subplots(1, len(available), figsize=(5.8 * len(available), 4.3), squeeze=False, layout="constrained")
+    err_note = "mean"
+    xs_all = sorted(paired_gaps_df[x_col].dropna().unique())
+
+    for ax, (col, sub_title, ylabel) in zip(axes[0], available):
+        for idx, sval in enumerate(series_vals):
+            ordered = paired_gaps_df[(paired_gaps_df[series_col] == sval) & paired_gaps_df[col].notna()].sort_values(x_col)
+            if ordered.empty:
+                continue
+            yerr, note = _extract_ci_or_std(ordered, col)
+            if note != "mean":
+                err_note = note
+            ax.errorbar(
+                ordered[x_col],
+                ordered[col],
+                yerr=yerr,
+                color=palette[idx % len(palette)],
+                marker=markers[idx % len(markers)],
+                markersize=5.0,
+                linewidth=1.8,
+                capsize=3.0,
+                elinewidth=1.0,
+                label=series_label_fn(sval),
+            )
+        ax.axhline(0.0, color="0.3", linestyle="--", linewidth=1.2, label="Parity (v = x)")
+        _include_zero_in_ylim(ax)
+        _set_exact_numeric_ticks(ax, xs_all, log_x=True)
+        ax.set(xlabel=x_label, ylabel=ylabel, title=sub_title)
+        ax.grid(alpha=0.25)
+        ax.legend(fontsize=8)
+    fig.suptitle(f"{title} ({err_note})", fontsize=12)
+    _save_and_show(fig, save_path, dpi=180)
+    return fig
+
+
+def plot_e3_interaction_penalties(
+    interaction_df: pd.DataFrame,
+    *,
+    factor_col: str,
+    title: str,
+    save_path: Path | None = None,
+):
+    """Plot complexity penalties G(h) = L(high, h) - L(low, h) for x-pred and v-pred vs. width h."""
+    if interaction_df is None or interaction_df.empty or "h" not in interaction_df.columns:
+        return None
+    specs = [
+        ("heldout_velocity_mse_penalty_mean", "Velocity MSE penalty G(h)", r"$\Delta \mathrm{MSE} = \mathcal{L}(\mathrm{high}, h) - \mathcal{L}(\mathrm{low}, h)$"),
+        ("converted_x_nmse_penalty_mean", "Clean-data NMSE penalty G(h)", r"$\Delta \mathrm{NMSE} = \mathcal{L}(\mathrm{high}, h) - \mathcal{L}(\mathrm{low}, h)$"),
+    ]
+    available = [(c, t, y) for c, t, y in specs if c in interaction_df.columns]
+    if not available:
+        return None
+    preds = _ordered_predictions(interaction_df["prediction"].unique())
+    xs_all = sorted(interaction_df["h"].dropna().unique())
+    lo_val = interaction_df[f"{factor_col}_low"].iloc[0] if f"{factor_col}_low" in interaction_df.columns else "low"
+    hi_val = interaction_df[f"{factor_col}_high"].iloc[0] if f"{factor_col}_high" in interaction_df.columns else "high"
+    err_note = "mean"
+
+    fig, axes = plt.subplots(1, len(available), figsize=(5.8 * len(available), 4.2), squeeze=False, layout="constrained")
+    for ax, (col, sub_title, ylabel) in zip(axes[0], available):
+        for idx_p, pred in enumerate(preds):
+            ordered = interaction_df[(interaction_df["prediction"] == pred) & interaction_df[col].notna()].sort_values("h")
+            if ordered.empty:
+                continue
+            yerr, note = _extract_ci_or_std(ordered, col)
+            if note != "mean":
+                err_note = note
+            _plot_log_series(ax, ordered["h"], ordered[col], yerr=yerr, pred=pred, fallback_idx=idx_p, log_y=False)
+        ax.axhline(0.0, color="0.35", linestyle="--", linewidth=1.1, label="Zero penalty")
+        _include_zero_in_ylim(ax)
+        _set_exact_numeric_ticks(ax, xs_all, log_x=True)
+        ax.set(xlabel="Network width h", ylabel=ylabel, title=f"{sub_title} ({factor_col}: {hi_val} − {lo_val})")
+        ax.grid(alpha=0.25)
+        ax.legend(fontsize=8.5)
+    fig.suptitle(f"{title} ({err_note})", fontsize=12)
+    _save_and_show(fig, save_path, dpi=180)
+    return fig
+
+
+def _annotate_heatmap(ax, matrix: np.ndarray, *, norm, cmap, fmt: str):
+    cmap_obj = plt.get_cmap(cmap).with_extremes(bad="#efefef")
+    masked = np.ma.masked_invalid(matrix)
+    im = ax.imshow(masked, aspect="auto", cmap=cmap_obj, norm=norm)
+    for r in range(matrix.shape[0]):
+        for c in range(matrix.shape[1]):
+            val = matrix[r, c]
+            if np.isfinite(val):
+                rgba = cmap_obj(norm(val))
+                lum = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]
+                txt_color = "white" if lum < 0.48 else "black"
+                ax.text(c, r, format(val, fmt), ha="center", va="center", color=txt_color, fontsize=8.5)
+            else:
+                ax.text(c, r, "—", ha="center", va="center", color="0.45", fontsize=8.5)
+    return im
+
+
+def plot_e3_heatmaps(
+    paired_gaps_df: pd.DataFrame,
+    summary_df: pd.DataFrame,
+    *,
+    row_col: str,
+    col_col: str,
+    row_label: str,
+    col_label: str,
+    title: str,
+    save_path: Path | None = None,
+):
+    """Plot 2x2 heatmaps over (row_col, col_col): x-pred MSE, v-pred MSE, v-x MSE gap, v-x NMSE gap."""
+    if summary_df is None or summary_df.empty or row_col not in summary_df.columns or col_col not in summary_df.columns:
+        return None
+    row_vals = sorted(summary_df[row_col].dropna().unique())
+    col_vals = sorted(summary_df[col_col].dropna().unique())
+    if not row_vals or not col_vals:
+        return None
+
+    def _pivot_grid(df, val_col):
+        if df is None or df.empty or val_col not in df.columns:
+            return np.full((len(row_vals), len(col_vals)), np.nan, dtype=np.float64)
+        piv = df.pivot_table(index=row_col, columns=col_col, values=val_col, aggfunc="mean")
+        piv = piv.reindex(index=row_vals, columns=col_vals)
+        return piv.to_numpy(dtype=np.float64)
+
+    x_sub = summary_df[summary_df["prediction"] == "x-pred"]
+    v_sub = summary_df[summary_df["prediction"] == "v-pred"]
+    grid_x = _pivot_grid(x_sub, "heldout_velocity_mse_mean")
+    grid_v = _pivot_grid(v_sub, "heldout_velocity_mse_mean")
+    grid_v_gap = _pivot_grid(paired_gaps_df, "heldout_velocity_mse_v_minus_x_mean")
+    grid_nmse_gap = _pivot_grid(paired_gaps_df, "converted_x_nmse_v_minus_x_mean")
+
+    fig, axes = plt.subplots(2, 2, figsize=(10.6, 8.2), layout="constrained")
+    pos_vals = np.concatenate([grid_x[np.isfinite(grid_x)], grid_v[np.isfinite(grid_v)]])
+    if pos_vals.size and (pos_vals > 0).all() and pos_vals.min() < pos_vals.max():
+        mse_norm = LogNorm(vmin=float(pos_vals.min()), vmax=float(pos_vals.max()))
+    else:
+        lo = float(np.nanmin(pos_vals)) if pos_vals.size else 0.0
+        hi = float(np.nanmax(pos_vals)) if pos_vals.size else 1.0
+        mse_norm = plt.Normalize(vmin=lo, vmax=max(hi, lo + 1e-6))
+
+    panels = [
+        (axes[0, 0], grid_x, mse_norm, "viridis", ".3f", "x-pred Velocity MSE"),
+        (axes[0, 1], grid_v, mse_norm, "viridis", ".3f", "v-pred Velocity MSE"),
+    ]
+    for ax, grid, gap_title in (
+        (axes[1, 0], grid_v_gap, "Paired Velocity MSE Gap (v − x; + = x-pred better)"),
+        (axes[1, 1], grid_nmse_gap, "Paired Clean NMSE Gap (v − x; + = x-pred better)"),
+    ):
+        finite = grid[np.isfinite(grid)]
+        max_abs = max(float(np.max(np.abs(finite))) if finite.size else 1.0, 1e-6)
+        gap_norm = TwoSlopeNorm(vmin=-max_abs, vcenter=0.0, vmax=max_abs)
+        panels.append((ax, grid, gap_norm, "RdBu", "+.3f", gap_title))
+
+    r_labels = [str(int(v)) if float(v).is_integer() else f"{v:g}" for v in row_vals]
+    c_labels = [str(int(v)) if float(v).is_integer() else f"{v:g}" for v in col_vals]
+    for ax, mat, norm, cmap, fmt, sub_title in panels:
+        im = _annotate_heatmap(ax, mat, norm=norm, cmap=cmap, fmt=fmt)
+        ax.set_xticks(range(len(col_vals)))
+        ax.set_xticklabels(c_labels)
+        ax.set_yticks(range(len(row_vals)))
+        ax.set_yticklabels(r_labels)
+        ax.set(xlabel=col_label, ylabel=row_label, title=sub_title)
+        fig.colorbar(im, ax=ax, shrink=0.88)
+
+    fig.suptitle(title, fontsize=12.5)
+    _save_and_show(fig, save_path, dpi=180)
+    return fig
+
+
+def plot_e3_singular_spectra(
+    sv_df: pd.DataFrame,
+    *,
+    series_col: str,
+    series_label_fn,
+    title: str,
+    r_fn=None,
+    save_path: Path | None = None,
+):
+    """Plot log-scale output weight singular value spectra across widths h and targets."""
+    if sv_df is None or sv_df.empty or series_col not in sv_df.columns or "h" not in sv_df.columns:
+        return None
+    series_vals = sorted(sv_df[series_col].dropna().unique())
+    widths = sorted(sv_df["h"].dropna().unique())
+    if not series_vals or not widths:
+        return None
+    preds = _ordered_predictions(sv_df["prediction"].unique())
+    palette = ("#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#8c564b")
+    styles = {"x-pred": "-", "v-pred": "--", "eps-pred": ":"}
+
+    fig, axes = plt.subplots(
+        1, len(series_vals), figsize=(4.2 * len(series_vals), 3.8), squeeze=False, sharey=True, layout="constrained"
+    )
+    for col_idx, (ax, sval) in enumerate(zip(axes[0], series_vals)):
+        sub = sv_df[sv_df[series_col] == sval]
+        grouped = sub.groupby(["h", "prediction", "index"], as_index=False)["singular_value"].mean()
+        has_pos = (grouped["singular_value"] > 0).any()
+        for w_idx, h in enumerate(widths):
+            for pred in preds:
+                curve = grouped[(grouped["h"] == h) & (grouped["prediction"] == pred)].sort_values("index")
+                if curve.empty:
+                    continue
+                ax.plot(
+                    curve["index"] + 1,
+                    curve["singular_value"],
+                    color=palette[w_idx % len(palette)],
+                    linestyle=styles.get(pred, "-"),
+                    linewidth=1.4,
+                    alpha=0.9,
+                    label=f"h={int(h)} · {pred}",
+                )
+        if r_fn is not None:
+            r_val = r_fn(sval)
+            ax.axvline(r_val, color="0.35", linestyle=":", linewidth=1.1, label=f"r = {int(r_val)}")
+        if has_pos:
+            ax.set_yscale("log")
+        ax.set(xlabel="Singular value index", title=series_label_fn(sval))
+        if col_idx == 0:
+            ax.set_ylabel(r"Singular value $\sigma_i(W_{\mathrm{out}})$")
+        ax.grid(alpha=0.25)
+        if col_idx == len(series_vals) - 1:
+            ax.legend(fontsize=6.8, ncol=1, loc="best")
+    fig.suptitle(title, fontsize=12)
+    _save_and_show(fig, save_path, dpi=180)
+    return fig
+
+
+def plot_e3_convergence(
+    histories_df: pd.DataFrame,
+    milestones_df: pd.DataFrame,
+    *,
+    condition_fn,
+    title: str,
+    save_path: Path | None = None,
+):
+    """Plot validation velocity MSE histories and milestone clean-data NMSE across conditions."""
+    has_hist = histories_df is not None and not histories_df.empty and (histories_df["kind"] == "val").any()
+    has_ms = milestones_df is not None and not milestones_df.empty and "converted_x_nmse" in milestones_df.columns
+    if not has_hist and not has_ms:
+        return None
+
+    source_df = histories_df[histories_df["kind"] == "val"].copy() if has_hist else milestones_df.copy()
+    source_df["_cond"] = condition_fn(source_df)
+    conditions = list(dict.fromkeys(source_df["_cond"]))
+    if not conditions:
+        return None
+    preds = _ordered_predictions(source_df["prediction"].unique())
+    nrows = (1 if has_hist else 0) + (1 if has_ms else 0)
+    ncols = len(conditions)
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(3.6 * ncols, 3.1 * nrows), squeeze=False, layout="constrained"
+    )
+    ms_copy = milestones_df.copy() if has_ms else pd.DataFrame()
+    if has_ms:
+        ms_copy["_cond"] = condition_fn(ms_copy)
+
+    for col_idx, cond in enumerate(conditions):
+        row_cursor = 0
+        if has_hist:
+            ax = axes[row_cursor, col_idx]
+            sub = source_df[source_df["_cond"] == cond]
+            agg = sub.groupby(["prediction", "step"], as_index=False)["loss"].mean()
+            for idx_p, pred in enumerate(preds):
+                curve = agg[agg["prediction"] == pred].sort_values("step")
+                if not curve.empty:
+                    style = _prediction_style(pred, idx_p)
+                    ax.plot(curve["step"], curve["loss"], color=style["color"], linewidth=1.6, label=pred)
+            if (agg["loss"] > 0).any():
+                ax.set_yscale("log")
+            ax.set(title=str(cond), xlabel="Optimizer step")
+            if col_idx == 0:
+                ax.set_ylabel("Validation velocity MSE")
+            ax.grid(alpha=0.25)
+            if col_idx == ncols - 1:
+                ax.legend(fontsize=7.5)
+            row_cursor += 1
+        if has_ms:
+            ax = axes[row_cursor, col_idx]
+            sub_m = ms_copy[ms_copy["_cond"] == cond]
+            agg_m = sub_m.groupby(["prediction", "steps"], as_index=False)["converted_x_nmse"].mean()
+            for idx_p, pred in enumerate(preds):
+                curve = agg_m[agg_m["prediction"] == pred].sort_values("steps")
+                if not curve.empty:
+                    style = _prediction_style(pred, idx_p)
+                    ax.plot(curve["steps"], curve["converted_x_nmse"], color=style["color"], marker=style["marker"], markersize=4.5, linewidth=1.6, label=pred)
+            if not agg_m.empty and (agg_m["converted_x_nmse"] > 0).any():
+                ax.set_yscale("log")
+            ax.set(xlabel="Milestone step")
+            if not has_hist:
+                ax.set_title(str(cond))
+            if col_idx == 0:
+                ax.set_ylabel("Clean x-space NMSE")
+            ax.grid(alpha=0.25)
+            if not has_hist and col_idx == ncols - 1:
+                ax.legend(fontsize=7.5)
+    fig.suptitle(title, fontsize=12)
+    _save_and_show(fig, save_path, dpi=180)
+    return fig
+
+
+def plot_e3a_summary(output: dict, save_dir: Path | str | None = None):
+    """Generate all E3A (linear rank r=2K vs. network width h) figures."""
+    summary_df = output.get("summary")
+    paired_df = output.get("paired_gaps")
+    inter_df = output.get("interaction_penalties")
+    sv_df = output.get("singular_values")
+    hist_df = output.get("histories")
+    ms_df = output.get("milestones")
+    fig_dir = Path(save_dir) if save_dir is not None else None
+    if summary_df is None or summary_df.empty:
+        return {}
+    D = int(summary_df["D"].iloc[0]) if "D" in summary_df.columns else 512
+
+    figs = {}
+    figs["velocity_and_nmse"] = _plot_e3_metric_grid(
+        summary_df,
+        x_col="h",
+        x_label="Network width h",
+        facet_col="K",
+        facet_label_fn=lambda k: f"K = {int(k)} (r = {2 * int(k)})",
+        row_specs=[
+            dict(col="heldout_velocity_mse_mean", ylabel="Held-out Velocity MSE", yscale="log"),
+            dict(col="converted_x_nmse_mean", ylabel="Clean-data NMSE", yscale="log", hline=1.0, hline_label="NMSE = 1"),
+        ],
+        title=f"E3A · Velocity MSE & Clean NMSE vs. width h (D = {D}, d = 1)",
+        save_path=(fig_dir / "e3a_velocity_and_nmse_vs_width.png") if fig_dir else None,
+        D=D,
+        r_fn=lambda k: 2 * int(k),
+    )
+    figs["prediction_gaps"] = plot_e3_paired_gaps(
+        paired_df,
+        x_col="h",
+        x_label="Network width h",
+        series_col="K",
+        series_label_fn=lambda k: f"K={int(k)} (r={2 * int(k)})",
+        title=f"E3A · Paired Prediction Gap vs. width h (D = {D}, d = 1)",
+        save_path=(fig_dir / "e3a_prediction_gap_vs_width.png") if fig_dir else None,
+    )
+    figs["interaction_penalty"] = plot_e3_interaction_penalties(
+        inter_df,
+        factor_col="K",
+        title="E3A · High-rank penalty G_r(h) vs. width h",
+        save_path=(fig_dir / "e3a_interaction_penalty.png") if fig_dir else None,
+    )
+    figs["heatmaps"] = plot_e3_heatmaps(
+        paired_df,
+        summary_df,
+        row_col="linear_dim",
+        col_col="h",
+        row_label="Linear rank r = 2K",
+        col_label="Network width h",
+        title=f"E3A · Performance & Gap Heatmaps over (r, h) (D = {D}, d = 1)",
+        save_path=(fig_dir / "e3a_heatmaps_r_h.png") if fig_dir else None,
+    )
+    figs["capacity_diagnostics"] = _plot_e3_metric_grid(
+        summary_df,
+        x_col="h",
+        x_label="Network width h",
+        facet_col="K",
+        facet_label_fn=lambda k: f"K = {int(k)} (r = {2 * int(k)})",
+        row_specs=[
+            dict(col="gen_normalized_orthogonal_residual_energy_mean", ylabel=r"Norm. ortho energy $/D$", yscale="log"),
+            dict(col="fourier_nearest_manifold_nmse_mean", ylabel="Nearest-manifold NMSE", yscale="log"),
+            dict(
+                col="effective_rank_mean",
+                ylabel="Effective rank",
+                ref_fn=lambda h, _k: min(D, float(h)),
+                ref_label=f"min(D={D}, h)",
+            ),
+            dict(
+                col="in_subspace_weight_energy_frac_mean",
+                ylabel="In-subspace weight frac",
+                ylim=(-0.03, 1.05),
+                ref_fn=lambda _h, k: min(1.0, (2.0 * float(k)) / D),
+                ref_label="isotropic r/D",
+            ),
+        ],
+        title=f"E3A · Orthogonal Residual, Nearest-Manifold NMSE & Spectral Capacity (D = {D})",
+        save_path=(fig_dir / "e3a_capacity_diagnostics.png") if fig_dir else None,
+        D=D,
+        r_fn=lambda k: 2 * int(k),
+    )
+    figs["fourier_diagnostics"] = _plot_e3_metric_grid(
+        summary_df,
+        x_col="h",
+        x_label="Network width h",
+        facet_col="K",
+        facet_label_fn=lambda k: f"K = {int(k)} (r = {2 * int(k)})",
+        row_specs=[
+            dict(col="sliced_W1_features_mean", ylabel="Sliced W1 (features)", yscale="log"),
+            dict(col="fourier_radial_mae_mean", ylabel="Fourier radial MAE", yscale="log"),
+            dict(col="fourier_phase_consistency_mean", ylabel="Phase consistency", ylim=(-0.1, 1.08), hline=1.0, hline_label="Perfect (1.0)"),
+            dict(col="fourier_valid_phase_fraction_mean", ylabel="Phase coverage", ylim=(-0.03, 1.05)),
+        ],
+        title=f"E3A · Fourier Geometry Diagnostics vs. width h (D = {D})",
+        save_path=(fig_dir / "e3a_fourier_diagnostics.png") if fig_dir else None,
+        D=D,
+    )
+    figs["singular_spectra"] = plot_e3_singular_spectra(
+        sv_df,
+        series_col="K",
+        series_label_fn=lambda k: f"K = {int(k)} (r = {2 * int(k)})",
+        title=f"E3A · Output Weight Singular Value Spectrum (D = {D})",
+        r_fn=lambda k: 2 * int(k),
+        save_path=(fig_dir / "e3a_singular_value_spectra.png") if fig_dir else None,
+    )
+    figs["convergence"] = plot_e3_convergence(
+        hist_df,
+        ms_df,
+        condition_fn=lambda df: df.apply(lambda row: f"K={int(row['K'])}, h={int(row['h'])}", axis=1),
+        title="E3A · Convergence Curves across (K, h)",
+        save_path=(fig_dir / "e3a_convergence_curves.png") if fig_dir else None,
+    )
+    return figs
+
+
+def plot_e3b_summary(output: dict, save_dir: Path | str | None = None):
+    """Generate all E3B (intrinsic dimension d vs. network width h) figures."""
+    summary_df = output.get("summary")
+    paired_df = output.get("paired_gaps")
+    inter_df = output.get("interaction_penalties")
+    sv_df = output.get("singular_values")
+    hist_df = output.get("histories")
+    ms_df = output.get("milestones")
+    fig_dir = Path(save_dir) if save_dir is not None else None
+    if summary_df is None or summary_df.empty:
+        return {}
+    D = int(summary_df["D"].iloc[0]) if "D" in summary_df.columns else 512
+    K = int(summary_df["K"].iloc[0]) if "K" in summary_df.columns else 64
+
+    figs = {}
+    figs["velocity_and_nmse"] = _plot_e3_metric_grid(
+        summary_df,
+        x_col="h",
+        x_label="Network width h",
+        facet_col="d",
+        facet_label_fn=lambda d: f"d = {int(d)} (K = {K}, r = {2 * K})",
+        row_specs=[
+            dict(col="heldout_velocity_mse_mean", ylabel="Held-out Velocity MSE", yscale="log"),
+            dict(col="converted_x_nmse_mean", ylabel="Clean-data NMSE", yscale="log", hline=1.0, hline_label="NMSE = 1"),
+        ],
+        title=f"E3B · Velocity MSE & Clean NMSE vs. width h (D = {D}, K = {K}, r = {2 * K})",
+        save_path=(fig_dir / "e3b_velocity_and_nmse_vs_width.png") if fig_dir else None,
+        D=D,
+        r_fn=lambda _d: 2 * K,
+    )
+    figs["prediction_gaps"] = plot_e3_paired_gaps(
+        paired_df,
+        x_col="h",
+        x_label="Network width h",
+        series_col="d",
+        series_label_fn=lambda d: f"d = {int(d)}",
+        title=f"E3B · Paired Prediction Gap vs. width h (D = {D}, K = {K}, r = {2 * K})",
+        save_path=(fig_dir / "e3b_prediction_gap_vs_width.png") if fig_dir else None,
+    )
+    figs["interaction_penalty"] = plot_e3_interaction_penalties(
+        inter_df,
+        factor_col="d",
+        title="E3B · Intrinsic-dimension penalty G_d(h) vs. width h",
+        save_path=(fig_dir / "e3b_interaction_penalty.png") if fig_dir else None,
+    )
+    figs["heatmaps"] = plot_e3_heatmaps(
+        paired_df,
+        summary_df,
+        row_col="d",
+        col_col="h",
+        row_label="Intrinsic dimension d",
+        col_label="Network width h",
+        title=f"E3B · Performance & Gap Heatmaps over (d, h) (D = {D}, K = {K}, r = {2 * K})",
+        save_path=(fig_dir / "e3b_heatmaps_d_h.png") if fig_dir else None,
+    )
+    figs["capacity_diagnostics"] = _plot_e3_metric_grid(
+        summary_df,
+        x_col="h",
+        x_label="Network width h",
+        facet_col="d",
+        facet_label_fn=lambda d: f"d = {int(d)}",
+        row_specs=[
+            dict(col="gen_normalized_orthogonal_residual_energy_mean", ylabel=r"Norm. ortho energy $/D$", yscale="log"),
+            dict(col="fourier_nearest_manifold_nmse_mean", ylabel="Nearest-manifold NMSE", yscale="log"),
+            dict(
+                col="effective_rank_mean",
+                ylabel="Effective rank",
+                ref_fn=lambda h, _d: min(D, float(h)),
+                ref_label=f"min(D={D}, h)",
+            ),
+            dict(
+                col="in_subspace_weight_energy_frac_mean",
+                ylabel="In-subspace weight frac",
+                ylim=(-0.03, 1.05),
+                ref_fn=lambda _h, _d: min(1.0, (2.0 * K) / D),
+                ref_label=f"isotropic ({2 * K}/{D})",
+            ),
+        ],
+        title=f"E3B · Orthogonal Residual, Nearest-Manifold NMSE & Spectral Capacity (D = {D}, K = {K})",
+        save_path=(fig_dir / "e3b_capacity_diagnostics.png") if fig_dir else None,
+        D=D,
+        r_fn=lambda _d: 2 * K,
+    )
+    figs["fourier_diagnostics"] = _plot_e3_metric_grid(
+        summary_df,
+        x_col="h",
+        x_label="Network width h",
+        facet_col="d",
+        facet_label_fn=lambda d: f"d = {int(d)}",
+        row_specs=[
+            dict(col="sliced_W1_features_mean", ylabel="Sliced W1 (features)", yscale="log"),
+            dict(col="fourier_radial_mae_mean", ylabel="Fourier radial MAE", yscale="log"),
+            dict(col="fourier_phase_consistency_mean", ylabel="Phase consistency", ylim=(-0.1, 1.08), hline=1.0, hline_label="Perfect (1.0)"),
+            dict(col="fourier_valid_phase_fraction_mean", ylabel="Phase coverage", ylim=(-0.03, 1.05)),
+        ],
+        title=f"E3B · Fourier Geometry Diagnostics vs. width h (D = {D}, K = {K})",
+        save_path=(fig_dir / "e3b_fourier_diagnostics.png") if fig_dir else None,
+        D=D,
+    )
+    figs["singular_spectra"] = plot_e3_singular_spectra(
+        sv_df,
+        series_col="d",
+        series_label_fn=lambda d: f"d = {int(d)}",
+        title=f"E3B · Output Weight Singular Value Spectrum (D = {D}, K = {K})",
+        r_fn=lambda _d: 2 * K,
+        save_path=(fig_dir / "e3b_singular_value_spectra.png") if fig_dir else None,
+    )
+    figs["convergence"] = plot_e3_convergence(
+        hist_df,
+        ms_df,
+        condition_fn=lambda df: df.apply(lambda row: f"d={int(row['d'])}, h={int(row['h'])}", axis=1),
+        title="E3B · Convergence Curves across (d, h)",
+        save_path=(fig_dir / "e3b_convergence_curves.png") if fig_dir else None,
+    )
+    return figs
+
+
+def _plot_e3c_overlap_panel(ax, df: pd.DataFrame, col: str, title: str, ylabel: str, *, log_y: bool = False):
+    dims = sorted(df["D"].dropna().unique())
+    palette = ("#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd")
+    markers = ("o", "s", "^", "D")
+    xs_all = sorted(df["D_over_h"].dropna().unique())
+    for idx, D_val in enumerate(dims):
+        sub = df[(df["D"] == D_val) & df[col].notna()].sort_values("D_over_h")
+        if sub.empty:
+            continue
+        yerr, _ = _extract_ci_or_std(sub, col)
+        ax.errorbar(
+            sub["D_over_h"],
+            sub[col],
+            yerr=yerr,
+            color=palette[idx % len(palette)],
+            marker=markers[idx % len(markers)],
+            markersize=5.0,
+            linewidth=1.8,
+            capsize=3.0,
+            elinewidth=1.0,
+            label=f"D = {int(D_val)}",
+        )
+    if log_y and (df[col].dropna() > 0).any():
+        ax.set_yscale("log")
+    else:
+        ax.axhline(0.0, color="0.3", linestyle="--", linewidth=1.1)
+        _include_zero_in_ylim(ax)
+    _set_exact_numeric_ticks(ax, xs_all, log_x=True)
+    ax.set(xlabel="Ambient-to-width ratio D / h", ylabel=ylabel, title=title)
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8)
+
+
+def plot_e3c_summary(output: dict, *, fixed_energy_output: dict | None = None, save_dir: Path | str | None = None):
+    """Generate E3C capacity-ratio (D/h) overlap plots and normalization control comparisons."""
+    summary_df = output.get("summary")
+    paired_df = output.get("paired_gaps")
+    sv_df = output.get("singular_values")
+    fig_dir = Path(save_dir) if save_dir is not None else None
+    if summary_df is None or summary_df.empty:
+        return {}
+    K = int(summary_df["K"].iloc[0]) if "K" in summary_df.columns else 8
+
+    figs = {}
+    if paired_df is not None and not paired_df.empty:
+        fig, axes = plt.subplots(2, 2, figsize=(11.4, 8.2), layout="constrained")
+        _plot_e3c_overlap_panel(
+            axes[0, 0], paired_df, "heldout_velocity_mse_v_minus_x_mean",
+            "Paired Velocity MSE gap (v − x) vs. D/h", r"$\mathrm{MSE}_v - \mathrm{MSE}_x$",
+        )
+        _plot_e3c_overlap_panel(
+            axes[0, 1], paired_df, "converted_x_nmse_v_minus_x_mean",
+            "Paired Clean-data NMSE gap (v − x) vs. D/h", r"$\mathrm{NMSE}_v - \mathrm{NMSE}_x$",
+        )
+        _plot_e3c_overlap_panel(
+            axes[1, 0], paired_df, "heldout_velocity_mse_x_pred_mean",
+            "x-pred Velocity MSE vs. D/h", "x-pred Velocity MSE", log_y=True,
+        )
+        _plot_e3c_overlap_panel(
+            axes[1, 1], paired_df, "heldout_velocity_mse_v_pred_mean",
+            "v-pred Velocity MSE vs. D/h", "v-pred Velocity MSE", log_y=True,
+        )
+        fig.suptitle(f"E3C · Capacity Ratio Scaling vs. D/h (K = {K}, r = {2 * K}, d = 1)", fontsize=12.5)
+        _save_and_show(fig, (fig_dir / "e3c_ratio_scaling.png") if fig_dir else None, dpi=180)
+        figs["ratio_scaling"] = fig
+
+    figs["diagnostics"] = _plot_e3_metric_grid(
+        summary_df,
+        x_col="D_over_h",
+        x_label="Capacity ratio D / h",
+        facet_col="D",
+        facet_label_fn=lambda d_val: f"D = {int(d_val)} (K = {K}, r = {2 * K})",
+        row_specs=[
+            dict(col="heldout_velocity_mse_mean", ylabel="Held-out Velocity MSE", yscale="log"),
+            dict(col="converted_x_nmse_mean", ylabel="Clean-data NMSE", yscale="log"),
+            dict(col="gen_normalized_orthogonal_residual_energy_mean", ylabel=r"Norm. ortho energy $/D$", yscale="log"),
+            dict(col="fourier_nearest_manifold_nmse_mean", ylabel="Nearest-manifold NMSE", yscale="log"),
+            dict(col="effective_rank_mean", ylabel="Effective rank"),
+        ],
+        title=f"E3C · Metrics vs. D/h across ambient dimensions (K = {K})",
+        save_path=(fig_dir / "e3c_diagnostics_vs_ratio.png") if fig_dir else None,
+    )
+    figs["singular_spectra"] = plot_e3_singular_spectra(
+        sv_df,
+        series_col="D",
+        series_label_fn=lambda d_val: f"D = {int(d_val)}",
+        title=f"E3C · Output Weight Singular Value Spectrum (K = {K}, r = {2 * K})",
+        r_fn=lambda _d: 2 * K,
+        save_path=(fig_dir / "e3c_singular_value_spectra.png") if fig_dir else None,
+    )
+
+    if fixed_energy_output is not None and fixed_energy_output.get("paired_gaps") is not None and not fixed_energy_output["paired_gaps"].empty and paired_df is not None and not paired_df.empty:
+        fe_gaps = fixed_energy_output["paired_gaps"]
+        fig_c, axes_c = plt.subplots(2, 2, figsize=(11.4, 8.2), layout="constrained")
+        _plot_e3c_overlap_panel(
+            axes_c[0, 0], paired_df, "heldout_velocity_mse_v_minus_x_mean",
+            "Unit Avg Variance (E||x||²=D) · Velocity Gap", r"$\mathrm{MSE}_v - \mathrm{MSE}_x$",
+        )
+        _plot_e3c_overlap_panel(
+            axes_c[0, 1], fe_gaps, "heldout_velocity_mse_v_minus_x_mean",
+            "Fixed Signal Energy (E||x||²=512) · Velocity Gap", r"$\mathrm{MSE}_v - \mathrm{MSE}_x$",
+        )
+        _plot_e3c_overlap_panel(
+            axes_c[1, 0], paired_df, "converted_x_nmse_v_minus_x_mean",
+            "Unit Avg Variance (E||x||²=D) · Clean NMSE Gap", r"$\mathrm{NMSE}_v - \mathrm{NMSE}_x$",
+        )
+        _plot_e3c_overlap_panel(
+            axes_c[1, 1], fe_gaps, "converted_x_nmse_v_minus_x_mean",
+            "Fixed Signal Energy (E||x||²=512) · Clean NMSE Gap", r"$\mathrm{NMSE}_v - \mathrm{NMSE}_x$",
+        )
+        fig_c.suptitle("E3C · Signal Normalization Control (Unit Variance vs. Fixed Energy = 512)", fontsize=12.5)
+        _save_and_show(fig_c, (fig_dir / "e3c_normalization_comparison.png") if fig_dir else None, dpi=180)
+        figs["normalization_comparison"] = fig_c
+    return figs
+
+
+def plot_e3_convergence_summary(output: dict, save_dir: Path | str | None = None):
+    """Plot 20k -> 40k extended convergence curves across high-complexity E3 endpoints."""
+    fig_dir = Path(save_dir) if save_dir is not None else None
+    hist_df = output.get("histories")
+    ms_df = output.get("milestones")
+    return plot_e3_convergence(
+        hist_df,
+        ms_df,
+        condition_fn=lambda df: df["condition"] if "condition" in df.columns else df.apply(lambda r: f"K={int(r['K'])}, d={int(r['d'])}, h={int(r['h'])}", axis=1),
+        title="E3 · Extended 40k Convergence Verification (5k, 10k, 20k, 30k, 40k)",
+        save_path=(fig_dir / "e3_convergence_40k.png") if fig_dir else None,
+    )

@@ -134,3 +134,8 @@ class Model(nn.Module):
         if self.skip_mode == "none":
             return out
         return out + self.skip_coeff(t_points, z) * z
+
+
+def model_parameter_count(model: nn.Module) -> int:
+    """Return total trainable parameter count for a model instance."""
+    return sum(int(p.numel()) for p in model.parameters())
