@@ -89,12 +89,13 @@ def _add_bottleneck_vline(ax, xs, hidden_dim, *, label=None):
         ax.axvline(hidden_dim, color="0.45", linestyle="--", linewidth=1.1, label=label)
 
 
-def _save_and_show(fig, save_path, *, dpi=140):
+def _save_and_show(fig, save_path, *, dpi=140, show: bool = True):
     if save_path is not None:
         out = Path(save_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out, dpi=dpi, bbox_inches="tight")
-    plt.show()
+    if show:
+        plt.show()
     plt.close(fig)
 
 
@@ -2197,3 +2198,374 @@ def plot_e3_convergence_summary(output: dict, save_dir: Path | str | None = None
         title="E3 · Extended 40k Convergence Verification (5k, 10k, 20k, 30k, 40k)",
         save_path=(fig_dir / "e3_convergence_40k.png") if fig_dir else None,
     )
+
+
+def _plot_e4_sweep_comparison(
+    bayes_sub: pd.DataFrame,
+    model_sub: pd.DataFrame | None,
+    *,
+    x_col: str,
+    x_label: str,
+    title: str,
+    save_path: Path | None = None,
+    show: bool = True,
+):
+    """Plot Bayes optimum vs available E1-E3 models (MSE, NMSE, Excess MSE E_theta, Irreducible Share)."""
+    if bayes_sub is None or bayes_sub.empty or x_col not in bayes_sub.columns:
+        return None
+    fig, axes = plt.subplots(2, 2, figsize=(12.2, 8.6), layout="constrained")
+    xs_all = sorted(bayes_sub[x_col].dropna().unique())
+    ordered_bayes = bayes_sub.sort_values(x_col)
+
+    series_palette = (
+        "#1f77b4",
+        "#ff7f0e",
+        "#2ca02c",
+        "#d62728",
+        "#9467bd",
+        "#8c564b",
+        "#e377c2",
+        "#17becf",
+    )
+    model_groups = []
+    if model_sub is not None and not model_sub.empty:
+        for (exp, h, pred), gdf in model_sub.groupby(["source_experiment", "h", "prediction"], sort=True):
+            model_groups.append((f"{exp} h={int(h)} {pred}", gdf.sort_values(x_col)))
+
+    # Panel (0,0): Velocity MSE + Bayes floor; (0,1): Clean NMSE + Bayes floor.
+    top_specs = [
+        (axes[0, 0], "bayes_velocity_mse_mean", "model_velocity_mse_mean", "Held-out Velocity MSE vs. Bayes Optimum", "Velocity MSE"),
+        (axes[0, 1], "bayes_x_nmse_mean", "model_x_nmse_mean", "Clean-Data NMSE vs. Bayes Optimum", "Clean-data x-NMSE"),
+    ]
+    for ax, b_col, m_col, sub_ttl, ylab in top_specs:
+        b_err, _ = _extract_ci_or_std(ordered_bayes, b_col)
+        ax.errorbar(
+            ordered_bayes[x_col],
+            ordered_bayes[b_col],
+            yerr=b_err,
+            color="#111111",
+            linestyle="--",
+            marker="*",
+            markersize=7.0,
+            linewidth=2.1,
+            capsize=3.0,
+            zorder=10,
+            label="Bayes optimum (irreducible floor)",
+        )
+        for idx, (label, gdf) in enumerate(model_groups):
+            if m_col not in gdf.columns or gdf[m_col].isna().all():
+                continue
+            m_err, _ = _extract_ci_or_std(gdf, m_col)
+            style = _prediction_style(label.split()[-1], idx)
+            ax.errorbar(
+                gdf[x_col],
+                gdf[m_col],
+                yerr=m_err,
+                color=series_palette[idx % len(series_palette)],
+                marker=style["marker"],
+                markersize=4.5,
+                linewidth=1.5,
+                capsize=2.5,
+                alpha=0.9,
+                label=label,
+            )
+        if (ordered_bayes[b_col] > 0).any():
+            ax.set_yscale("log")
+        _set_exact_numeric_ticks(ax, xs_all, log_x=True)
+        ax.set(xlabel=x_label, ylabel=ylab, title=sub_ttl)
+        ax.grid(alpha=0.25)
+        ax.legend(fontsize=7.2, loc="best")
+
+    # Panel (1,0): Excess velocity MSE E_theta = E[||v_theta - v_Bayes||^2] / D; (1,1): Bayes-explained share.
+    bot_specs = [
+        (axes[1, 0], "excess_velocity_mse_mean", r"Matched Excess Error $\mathcal{E}_\theta = \frac{1}{D}\mathbb{E}\|\hat v_\theta - \hat v_{\mathrm{Bayes}}\|^2$", r"Excess Velocity MSE $\mathcal{E}_\theta$", True),
+        (axes[1, 1], "bayes_explained_fraction_mean", r"Bayes Share ($\mathrm{MSE}_{\mathrm{Bayes}} / \mathrm{MSE}_\theta$)", "Irreducible Fraction", False),
+    ]
+    for ax, col, sub_ttl, ylab, is_log in bot_specs:
+        plotted = False
+        for idx, (label, gdf) in enumerate(model_groups):
+            if col not in gdf.columns or gdf[col].isna().all():
+                continue
+            yerr, _ = _extract_ci_or_std(gdf, col)
+            style = _prediction_style(label.split()[-1], idx)
+            ax.errorbar(
+                gdf[x_col],
+                gdf[col],
+                yerr=yerr,
+                color=series_palette[idx % len(series_palette)],
+                marker=style["marker"],
+                markersize=4.5,
+                linewidth=1.6,
+                capsize=2.5,
+                label=label,
+            )
+            plotted = True
+        if not plotted:
+            ax.text(0.5, 0.5, "No matched local models found\n(run on host with E1/E2/E3 checkpoints)", transform=ax.transAxes, ha="center", va="center", color="0.45", fontsize=9)
+        elif is_log and any((gdf[col].dropna() > 0).any() for _, gdf in model_groups if col in gdf.columns):
+            ax.set_yscale("log")
+        elif not is_log:
+            ax.axhline(1.0, color="#111111", linestyle="--", linewidth=1.1, label="Bayes-limited (1.0)")
+            ax.set_ylim(-0.05, 1.08)
+        _set_exact_numeric_ticks(ax, xs_all, log_x=True)
+        ax.set(xlabel=x_label, ylabel=ylab, title=sub_ttl)
+        ax.grid(alpha=0.25)
+        if plotted:
+            ax.legend(fontsize=7.2, loc="best")
+
+    fig.suptitle(title, fontsize=12.5)
+    _save_and_show(fig, save_path, dpi=180, show=show)
+    return fig
+
+
+def plot_e4_per_timestep(
+    bayes_per_t: pd.DataFrame,
+    model_per_t: pd.DataFrame | None = None,
+    *,
+    save_path: Path | None = None,
+    show: bool = True,
+):
+    """Plot timestep-wise Bayes velocity MSE and clean NMSE across E2 (d) and E1 (K) sweeps."""
+    if bayes_per_t is None or bayes_per_t.empty:
+        return None
+    fig, axes = plt.subplots(2, 2, figsize=(12.2, 8.2), layout="constrained")
+    palette = ("#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#17becf")
+
+    panels = [
+        (axes[0, 0], bayes_per_t[bayes_per_t["in_e2"]], "d", "bayes_velocity_mse_mean", "E2 Sweep (K=64) · Bayes Velocity MSE(t)", "Velocity MSE", lambda v: f"d={int(v)}"),
+        (axes[0, 1], bayes_per_t[bayes_per_t["in_e2"]], "d", "bayes_x_nmse_mean", "E2 Sweep (K=64) · Bayes Clean NMSE(t)", "Clean-data x-NMSE", lambda v: f"d={int(v)}"),
+        (axes[1, 0], bayes_per_t[bayes_per_t["in_e1"]], "K", "bayes_velocity_mse_mean", "E1 Sweep (d=1) · Bayes Velocity MSE(t)", "Velocity MSE", lambda v: f"K={int(v)}"),
+        (axes[1, 1], bayes_per_t[bayes_per_t["in_e1"]], "K", "bayes_x_nmse_mean", "E1 Sweep (d=1) · Bayes Clean NMSE(t)", "Clean-data x-NMSE", lambda v: f"K={int(v)}"),
+    ]
+    for ax, sub, col_var, m_col, ttl, ylab, lbl_fn in panels:
+        if sub.empty:
+            ax.text(0.5, 0.5, "N/A", transform=ax.transAxes, ha="center", va="center", color="0.45")
+            ax.set(title=ttl, xlabel="t", ylabel=ylab)
+            continue
+        vals = sorted(sub[col_var].dropna().unique())
+        show_vals = vals if len(vals) <= 5 else [vals[0], vals[len(vals) // 2], vals[-1]]
+        for idx, val in enumerate(show_vals):
+            ordered = sub[sub[col_var] == val].sort_values("t")
+            ax.plot(
+                ordered["t"],
+                ordered[m_col],
+                color=palette[idx % len(palette)],
+                marker="o",
+                markersize=4.5,
+                linewidth=1.8,
+                label=f"Bayes {lbl_fn(val)}",
+            )
+            if model_per_t is not None and not model_per_t.empty:
+                ref_k = int(bayes_per_t[bayes_per_t["in_e2"]]["K"].iloc[0]) if not bayes_per_t[bayes_per_t["in_e2"]].empty else 64
+                ref_d = int(bayes_per_t[bayes_per_t["in_e1"]]["d"].iloc[0]) if not bayes_per_t[bayes_per_t["in_e1"]].empty else 1
+                m_filter = (
+                    (model_per_t["d"] == val) & (model_per_t["K"] == ref_k)
+                    if col_var == "d"
+                    else (model_per_t["K"] == val) & (model_per_t["d"] == ref_d)
+                )
+                m_sub = model_per_t[m_filter]
+                if not m_sub.empty:
+                    m_x = m_sub[m_sub["prediction"] == "x-pred"].sort_values("t")
+                    mod_col = m_col.replace("bayes_", "model_")
+                    if not m_x.empty and mod_col in m_x.columns:
+                        # Prefer narrowest/default h=256 if multiple widths exist.
+                        if "h" in m_x.columns and (m_x["h"] == 256).any():
+                            m_x = m_x[m_x["h"] == 256]
+                        ax.plot(
+                            m_x["t"],
+                            m_x[mod_col],
+                            color=palette[idx % len(palette)],
+                            linestyle=":",
+                            alpha=0.75,
+                            linewidth=1.4,
+                            label=f"x-pred {lbl_fn(val)}",
+                        )
+        if (sub[m_col] > 0).any():
+            ax.set_yscale("log")
+        ax.set(xlabel="Timestep t", ylabel=ylab, title=ttl)
+        ax.grid(alpha=0.25)
+        ax.legend(fontsize=7.2, ncol=2)
+
+    fig.suptitle("E4A · Timestep-wise Bayes-Optimal Denoising Bounds", fontsize=12.5)
+    _save_and_show(fig, save_path, dpi=180, show=show)
+    return fig
+
+
+def plot_e4_grid_convergence(grid_conv_summary: pd.DataFrame, *, save_path: Path | None = None, show: bool = True):
+    """Plot uniform grid convergence (2048/4096/8192 vs adaptive) across conditions and timesteps."""
+    if grid_conv_summary is None or grid_conv_summary.empty:
+        return None
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.4), layout="constrained")
+    palette = ("#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd")
+
+    # Left: random_t MSE across uniform grid sizes (plus adaptive star).
+    rand_sub = grid_conv_summary[grid_conv_summary["scope"] == "random_t"]
+    ax0 = axes[0]
+    if not rand_sub.empty:
+        keys = sorted({(int(r["K"]), int(r["d"])) for _, r in rand_sub.iterrows()})
+        show_keys = keys if len(keys) <= 5 else [keys[0], keys[len(keys) // 2], keys[-1]]
+        for idx, (k_val, d_val) in enumerate(show_keys):
+            sub = rand_sub[(rand_sub["K"] == k_val) & (rand_sub["d"] == d_val)]
+            unif = sub[sub["grid_label"] != "adaptive"].sort_values("grid_size")
+            adap = sub[sub["grid_label"] == "adaptive"]
+            col = palette[idx % len(palette)]
+            if not unif.empty:
+                ax0.plot(
+                    unif["grid_size"],
+                    unif["bayes_velocity_mse_mean"],
+                    color=col,
+                    marker="o",
+                    linewidth=1.8,
+                    label=f"K={k_val}, d={d_val}",
+                )
+            if not adap.empty and not unif.empty:
+                ax0.axhline(
+                    float(adap["bayes_velocity_mse_mean"].iloc[0]),
+                    color=col,
+                    linestyle="--",
+                    alpha=0.65,
+                    linewidth=1.2,
+                )
+        ax0.set_xscale("log")
+        if (rand_sub["bayes_velocity_mse_mean"] > 0).any():
+            ax0.set_yscale("log")
+        ax0.set(xlabel="Uniform periodic grid resolution M", ylabel="Bayes Velocity MSE", title="Uniform Grid Convergence (dashed = adaptive limit)")
+        ax0.grid(alpha=0.25)
+        ax0.legend(fontsize=8)
+
+    # Right: max relative discretization error vs t across grid sizes.
+    ft_sub = grid_conv_summary[grid_conv_summary["scope"] == "fixed_t"]
+    ax1 = axes[1]
+    if not ft_sub.empty:
+        worst_by_grid = ft_sub.groupby(["grid_label", "grid_size", "t"], as_index=False)["rel_diff_vs_adaptive_v_mse_mean"].max()
+        for idx, (g_lbl, g_df) in enumerate(worst_by_grid.groupby("grid_label", sort=False)):
+            ordered = g_df.sort_values("t")
+            ax1.plot(
+                ordered["t"],
+                ordered["rel_diff_vs_adaptive_v_mse_mean"].clip(lower=1e-10),
+                color=palette[idx % len(palette)],
+                marker="s",
+                markersize=4.0,
+                linewidth=1.7,
+                label=f"Uniform M={g_lbl}",
+            )
+        ax1.axhline(1e-3, color="0.4", linestyle=":", linewidth=1.2, label="0.1% tolerance")
+        ax1.set_yscale("log")
+        ax1.set(xlabel="Timestep t", ylabel="Max relative MSE error vs. adaptive", title="Discretization Error vs. SNR (worst across K, d)")
+        ax1.grid(alpha=0.25)
+        ax1.legend(fontsize=8)
+
+    fig.suptitle("E4A · Numerical Quadrature Convergence Verification", fontsize=12)
+    _save_and_show(fig, save_path, dpi=180, show=show)
+    return fig
+
+
+def plot_e4_excess_vs_width(model_summary: pd.DataFrame, *, save_path: Path | None = None, show: bool = True):
+    """Plot E_theta = E[||v_theta - v_Bayes||^2]/D and total MSE vs network width h (Scenario A vs B)."""
+    if model_summary is None or model_summary.empty or "h" not in model_summary.columns:
+        return None
+    if model_summary["h"].nunique() < 2:
+        return None
+    # Prefer E3B intrinsic-dimension sweep across widths, falling back to any multi-width sweep.
+    multi_k_e3b = model_summary[
+        model_summary["source_experiment"].isin(("e3b", "e2_intrinsic"))
+    ] if "source_experiment" in model_summary.columns else model_summary
+    if not multi_k_e3b.empty and multi_k_e3b["h"].nunique() >= 2:
+        target_k = int(multi_k_e3b["K"].mode().iloc[0])
+        e3b = multi_k_e3b[multi_k_e3b["K"] == target_k]
+        facet_col = "d"
+    else:
+        target_k = int(model_summary["K"].mode().iloc[0])
+        e3b = model_summary[model_summary["K"] == target_k]
+        facet_col = "d" if e3b["d"].nunique() >= 2 else "K"
+        if facet_col == "K":
+            e3b = model_summary
+    if e3b.empty or e3b["h"].nunique() < 2:
+        return None
+    facets = sorted(e3b[facet_col].dropna().unique())
+    preds = _ordered_predictions(e3b["prediction"].unique())
+    fig, axes = plt.subplots(2, len(facets), figsize=(4.2 * len(facets), 6.4), squeeze=False, sharex=True, layout="constrained")
+    hs = sorted(e3b["h"].dropna().unique())
+    for col_i, fval in enumerate(facets):
+        sub = e3b[e3b[facet_col] == fval]
+        ax_top, ax_bot = axes[0, col_i], axes[1, col_i]
+        b_floor = float(sub["bayes_velocity_mse_mean"].mean())
+        ax_top.axhline(b_floor, color="#111111", linestyle="--", linewidth=1.5, label="Bayes floor")
+        for idx_p, pred in enumerate(preds):
+            ordered = sub[sub["prediction"] == pred].sort_values("h")
+            if ordered.empty:
+                continue
+            yerr_m, _ = _extract_ci_or_std(ordered, "model_velocity_mse_mean")
+            _plot_log_series(ax_top, ordered["h"], ordered["model_velocity_mse_mean"], yerr=yerr_m, pred=pred, fallback_idx=idx_p)
+            yerr_e, _ = _extract_ci_or_std(ordered, "excess_velocity_mse_mean")
+            _plot_log_series(ax_bot, ordered["h"], ordered["excess_velocity_mse_mean"], yerr=yerr_e, pred=pred, fallback_idx=idx_p)
+        ax_top.set_title(f"{facet_col}={int(fval)}")
+        for ax in (ax_top, ax_bot):
+            _set_exact_numeric_ticks(ax, hs, log_x=True)
+            ax.grid(alpha=0.25)
+            ax.legend(fontsize=7.5)
+        if col_i == 0:
+            ax_top.set_ylabel("Total Velocity MSE")
+            ax_bot.set_ylabel(r"Excess MSE $\mathcal{E}_\theta$")
+        ax_bot.set_xlabel("Network width h")
+    fig.suptitle(r"E4A Scenario Test · Total Error & Excess Error $\mathcal{E}_\theta$ vs. Width h", fontsize=12)
+    _save_and_show(fig, save_path, dpi=180, show=show)
+    return fig
+
+
+def plot_e4_bayes_summary(
+    bayes_output: dict, comp_output: dict | None = None, save_dir: Path | str | None = None, *, show: bool = True
+) -> dict:
+    """Generate and save all E4A Bayes benchmark and model-comparison plots."""
+    fig_dir = Path(save_dir) if save_dir is not None else Path(bayes_output["output_root"]) / "figures"
+    bayes_sum = bayes_output.get("bayes_summary")
+    bayes_pt = bayes_output.get("bayes_per_timestep_summary")
+    grid_sum = bayes_output.get("bayes_grid_convergence_summary")
+    model_sum = comp_output.get("model_comparison_summary") if comp_output else None
+    model_pt = comp_output.get("model_comparison_per_t_summary") if comp_output else None
+
+    figs = {}
+    if bayes_sum is not None and not bayes_sum.empty:
+        e2_b = bayes_sum[bayes_sum["in_e2"]]
+        if not e2_b.empty:
+            e2_k = int(e2_b["K"].iloc[0])
+            e2_d = int(e2_b["D"].iloc[0])
+            e2_n = int(e2_b["test_samples"].iloc[0]) if "test_samples" in e2_b.columns else None
+            n_note = f", N = {e2_n}" if e2_n is not None else ""
+            e2_m = model_sum[model_sum["K"] == e2_k] if (model_sum is not None and not model_sum.empty) else None
+            figs["e2_vs_bayes"] = _plot_e4_sweep_comparison(
+                e2_b,
+                e2_m,
+                x_col="d",
+                x_label="Intrinsic dimension d",
+                title=f"E4A Priority 1 · Intrinsic Dimension Scaling vs. Bayes Floor (K = {e2_k}, D = {e2_d}{n_note})",
+                save_path=fig_dir / "e4a_e2_intrinsic_dim_vs_bayes.png",
+                show=show,
+            )
+        e1_b = bayes_sum[bayes_sum["in_e1"]]
+        if not e1_b.empty:
+            e1_dim = int(e1_b["d"].iloc[0])
+            e1_d = int(e1_b["D"].iloc[0])
+            e1_n = int(e1_b["test_samples"].iloc[0]) if "test_samples" in e1_b.columns else None
+            n_note = f", N = {e1_n}" if e1_n is not None else ""
+            e1_m = model_sum[model_sum["d"] == e1_dim] if (model_sum is not None and not model_sum.empty) else None
+            figs["e1_vs_bayes"] = _plot_e4_sweep_comparison(
+                e1_b,
+                e1_m,
+                x_col="K",
+                x_label="Fourier harmonics K (linear rank r = 2K)",
+                title=f"E4A Priority 2 · Linear Rank Scaling vs. Bayes Floor (d = {e1_dim}, D = {e1_d}{n_note})",
+                save_path=fig_dir / "e4a_e1_rank_vs_bayes.png",
+                show=show,
+            )
+    figs["per_timestep"] = plot_e4_per_timestep(
+        bayes_pt, model_pt, save_path=fig_dir / "e4a_per_timestep_bayes.png", show=show
+    )
+    figs["grid_convergence"] = plot_e4_grid_convergence(
+        grid_sum, save_path=fig_dir / "e4a_grid_convergence.png", show=show
+    )
+    if model_sum is not None and not model_sum.empty:
+        excess_fig = plot_e4_excess_vs_width(model_sum, save_path=fig_dir / "e4a_excess_vs_width.png", show=show)
+        if excess_fig is not None:
+            figs["excess_vs_width"] = excess_fig
+    return figs

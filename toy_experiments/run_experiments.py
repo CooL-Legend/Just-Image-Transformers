@@ -10,6 +10,13 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 import torch
 
+from .bayes import (
+    BayesSolverSettings,
+    build_e4a_datasets,
+    detect_bayes_runtime,
+    evaluate_models_against_bayes,
+    run_e4a_bayes_benchmark,
+)
 from .checkpoints import (
     IncompatibleCheckpoint,
     atomic_json,
@@ -44,7 +51,7 @@ from .config import (
     validate_config,
     width_for_ratio,
 )
-from .plotting import save_e1_sample_figure
+from .plotting import plot_e4_bayes_summary, save_e1_sample_figure
 from .reporting import (
     build_reports,
     paired_factor_penalties,
@@ -1373,11 +1380,50 @@ def stage_configs(
             e3b_root=root / "e3b_intrinsic_width",
             convergence_resume_step=20000,
         )
+    if stage in ("e4a_smoke", "e4a_pilot", "e4a_e2", "e4a_e1", "e4a"):
+        if stage == "e4a_smoke":
+            e4_root = root / "smoke_e4_bayes"
+            s = tuple(seeds) if seeds is not None else (SEED,)
+            datasets = build_e4a_datasets(
+                scope="all",
+                harmonics=(1, 16),
+                intrinsic_dims=(1, 8),
+                e2_harmonics=16,
+                dimensions=(64,),
+                seeds=s,
+                test_samples=64,
+                denoising_eval_times=(0.2, 0.8),
+                output_root=e4_root,
+            )
+            solver = BayesSolverSettings(coarse_grid=2048, grid_sizes=(512, 1024, 2048), chunk_size=64)
+        elif stage == "e4a_pilot":
+            e4_root = root / "e4_bayes_pilot"
+            s = tuple(seeds) if seeds is not None else (SEED,)
+            datasets = build_e4a_datasets(
+                scope="all",
+                seeds=s,
+                test_samples=1000,
+                output_root=e4_root,
+            )
+            solver = BayesSolverSettings()
+        else:
+            e4_root = root / "e4_bayes"
+            scope = "e2" if stage == "e4a_e2" else ("e1" if stage == "e4a_e1" else "all")
+            s = tuple(seeds) if seeds is not None else tuple(SEEDS)
+            datasets = build_e4a_datasets(scope=scope, seeds=s, test_samples=10000, output_root=e4_root)
+            solver = BayesSolverSettings()
+        return dict(
+            e4a_datasets=datasets,
+            e4a_root=e4_root,
+            e4a_solver=solver,
+            results_base=root,
+            device=device,
+        )
     raise ValueError(f"Unknown stage {stage!r}")
 
 
 def run_stage(stage: str, **kwargs):
-    """Execute any configured stage across E0–E3 sweeps."""
+    """Execute any configured stage across E0–E4A sweeps."""
     bundle = stage_configs(stage, **kwargs)
     results = {}
     if "e0" in bundle:
@@ -1425,10 +1471,37 @@ def run_stage(stage: str, **kwargs):
             e3b_root=bundle.get("e3b_root"),
             resume_from_step=bundle.get("convergence_resume_step", 20000),
         )
+    if "e4a_datasets" in bundle:
+        rt = detect_bayes_runtime(device=bundle.get("device"))
+        print(
+            f"E4A runtime: os={rt['os_sys']} platform={rt['platform']} "
+            f"device={rt['device']} coarse_dtype={rt['coarse_dtype']}"
+        )
+        for name, present in rt["available_model_roots"].items():
+            print(f"  Model folder {name}: {'found' if present else 'absent locally (skipped)'}")
+        bayes_out = run_e4a_bayes_benchmark(
+            bundle["e4a_datasets"],
+            output_root=bundle["e4a_root"],
+            device=rt["device"],
+            solver=bundle["e4a_solver"],
+        )
+        comp_out = evaluate_models_against_bayes(
+            bayes_out,
+            results_base=bundle.get("results_base"),
+            device=rt["device"],
+            solver=bundle["e4a_solver"],
+        )
+        figs = plot_e4_bayes_summary(
+            bayes_out, comp_out, save_dir=Path(bundle["e4a_root"]) / "figures", show=False
+        )
+        results["e4a"] = dict(bayes=bayes_out, comparison=comp_out, figures=figs, runtime=rt)
     return results
 
 
 def main(argv=None):
+    import matplotlib.pyplot as plt
+
+    plt.switch_backend("Agg")
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
@@ -1456,6 +1529,11 @@ def main(argv=None):
             "e3b",
             "e3c",
             "e3c_fixed_energy",
+            "e4a_smoke",
+            "e4a_pilot",
+            "e4a_e2",
+            "e4a_e1",
+            "e4a",
         ),
         default="smoke",
         help="Experiment stage to run or resume",
