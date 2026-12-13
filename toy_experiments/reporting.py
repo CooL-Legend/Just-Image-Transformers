@@ -252,6 +252,18 @@ def width_rescue_contrasts(
     return pd.DataFrame(rows)
 
 
+def aggregate_metrics_frame(df: pd.DataFrame, group_cols: list[str], metric_cols: list[str]) -> pd.DataFrame:
+    """Aggregate arbitrary metric columns across seeds with mean, std, and Student's t 95% CIs."""
+    active_groups = [col for col in group_cols if col in df.columns]
+    present = [col for col in metric_cols if col in df.columns]
+    columns = [*active_groups, "seed_count"]
+    for col in present:
+        columns.extend([f"{col}_mean", f"{col}_std", f"{col}_ci95_half", f"{col}_ci95_low", f"{col}_ci95_high"])
+    if df.empty or not active_groups or not present:
+        return pd.DataFrame(columns=columns)
+    return _aggregate_stat_columns(df, active_groups, present).sort_values(active_groups).reset_index(drop=True)
+
+
 def aggregate_quality(frame, metric="sliced_W1_2d"):
     base_metrics = [
         metric,

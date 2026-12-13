@@ -13,6 +13,8 @@ E1_NOTEBOOK = TOY_DIR / "e1_fourier_experiment.ipynb"
 E2_NOTEBOOK = TOY_DIR / "e2_residual_experiment.ipynb"
 E2I_NOTEBOOK = TOY_DIR / "e2_intrinsic_dim_experiment.ipynb"
 E3_NOTEBOOK = TOY_DIR / "e3_capacity_experiment.ipynb"
+E4_NOTEBOOK = TOY_DIR / "e4_bayes_benchmark.ipynb"
+E4_NOTEBOOK = TOY_DIR / "e4_bayes_benchmark.ipynb"
 
 
 def _run_notebook(notebook_path: Path, monkeypatch, *, transform_settings=None, after_settings=None):
@@ -366,3 +368,74 @@ def test_standardized_e3_notebook(tmp_path, monkeypatch):
     assert (tmp_path / "e3b" / "figures" / "e3b_heatmaps_d_h.png").is_file()
     assert (tmp_path / "e3c" / "figures" / "e3c_normalization_comparison.png").is_file()
     assert (tmp_path / "e3_conv" / "figures" / "e3_convergence_40k.png").is_file()
+
+
+def test_standardized_e4_notebook(tmp_path, monkeypatch):
+    import torch
+    from toy_experiments.bayes import BayesSolverSettings, build_e4a_datasets, reconstruct_heldout_batch
+    from toy_experiments.config import scientific_settings
+    from toy_experiments.model import Model
+
+    def override_e4(ns):
+        e4_root = tmp_path / "e4_bayes"
+        solver = BayesSolverSettings(coarse_grid=1024, grid_sizes=(512, 1024), adaptive=True, chunk_size=16)
+        datasets = build_e4a_datasets(
+            scope="all",
+            harmonics=(1, 8),
+            intrinsic_dims=(1, 4),
+            e2_harmonics=8,
+            dimensions=(32,),
+            seeds=(42,),
+            test_samples=16,
+            denoising_eval_times=(0.5,),
+            output_root=e4_root,
+        )
+        # Create one synthetic MPS E1 checkpoint and one simulated Windows CUDA E3B checkpoint.
+        for folder, exp_tag, K, d, h, dev_type in (
+            ("e1_fourier/K_8", "mps", 8, 1, 256, "mps"),
+            ("e3b_intrinsic_width/d_4_h_128", "cuda", 8, 4, 128, "cuda"),
+            ("e3b_intrinsic_width/d_4_h_512", "cuda", 8, 4, 512, "cuda"),
+        ):
+            cfg = datasets[(K, d)]["config"]
+            batch = reconstruct_heldout_batch(cfg, 32, 42)
+            m = Model(32, hidden_dim=h, hidden_layers=2)
+            with torch.no_grad():
+                z = batch["t_denoise"][:, None] * batch["x_denoise"] + (1.0 - batch["t_denoise"][:, None]) * batch["eps_denoise"]
+                v_pred = (m(z, batch["t_denoise"]) - z) / (1.0 - batch["t_denoise"][:, None])
+                v_mse = (v_pred - (batch["x_denoise"] - batch["eps_denoise"])).square().mean().item()
+            out_dir = tmp_path / folder / "seed_42" / "dimension_32"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                dict(
+                    version=2,
+                    signature="synthetic",
+                    D=32,
+                    seed=42,
+                    step=20000,
+                    projection=batch["P"],
+                    settings=dict(scientific_settings(replace(cfg, hidden_dim=h, hidden_layers=2)), device_type=dev_type, torch_version="2.4.0"),
+                    records={"x-pred": {"seed": 42, "D": 32, "prediction": "x-pred", "step": 20000, "model_state_dict": m.state_dict(), "metrics": {"heldout_velocity_mse": v_mse, "converted_x_nmse": v_mse * 0.5}}},
+                ),
+                out_dir / "result.pt",
+            )
+
+        ns["RESULTS_BASE"] = tmp_path
+        ns["E4_ROOT"] = e4_root
+        ns["E4_DATASETS"] = datasets
+        ns["E4_SOLVER"] = solver
+        ns["EVAL_DEVICE"] = "cpu"
+
+    ns = _run_notebook(
+        E4_NOTEBOOK,
+        monkeypatch,
+        transform_settings=lambda src: re.sub(r'^STAGE\s*=.*$', 'STAGE = "e4a_smoke"', src, count=1, flags=re.MULTILINE),
+        after_settings=override_e4,
+    )
+    assert ns["bayes_output"]["manifest"]["datasets_count"] == 3
+    assert ns["bayes_output"]["manifest"]["unconverged_total"] == 0
+    assert len(ns["comp_output"]["model_comparison"]) == 3
+    assert set(ns["comp_output"]["model_comparison"]["source_device_type"]) == {"mps", "cuda"}
+    for name in ("bayes_summary.csv", "bayes_per_timestep_summary.csv", "bayes_grid_convergence_summary.csv", "model_comparison_summary.csv"):
+        assert (tmp_path / "e4_bayes" / name).is_file()
+    for fig_name in ("e4a_e2_intrinsic_dim_vs_bayes.png", "e4a_e1_rank_vs_bayes.png", "e4a_per_timestep_bayes.png", "e4a_grid_convergence.png", "e4a_excess_vs_width.png"):
+        assert (tmp_path / "e4_bayes" / "figures" / fig_name).is_file()
