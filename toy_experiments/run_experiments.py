@@ -51,7 +51,7 @@ from .config import (
     validate_config,
     width_for_ratio,
 )
-from .plotting import plot_e4_bayes_summary, save_e1_sample_figure
+from .plotting import plot_e4_bayes_summary, save_e1_sample_figure, save_e2_intrinsic_sample_figure
 from .reporting import (
     build_reports,
     paired_factor_penalties,
@@ -529,6 +529,12 @@ def run_e2_intrinsic_sweep(
     _write_csv_atomic(Path(output_root) / "sweep_paired_gaps.csv", paired_gaps)
     sweep["paired_gaps"] = paired_gaps
     sweep["reused_sources"] = reused_sources
+    figures = {}
+    for d_val, output in sweep["outputs"].items():
+        path = save_e2_intrinsic_sample_figure(configs[d_val], output["results"], Path(output_root) / "samples")
+        if path is not None:
+            figures[d_val] = path
+    sweep["sample_figures"] = figures
     return sweep
 
 

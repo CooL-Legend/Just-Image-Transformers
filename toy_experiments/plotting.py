@@ -14,7 +14,7 @@ import torch
 
 from .checkpoints import load_artifact, prepare_output
 from .config import SEED, TARGET_OPTIMAL_SKIP_SIGNS, apply_config, projected_samples_key
-from .data import fourier_features, sample_underlying_data, signal_scale
+from .data import fourier_features, fourier_group_indices, sample_underlying_data, signal_scale
 from .runtime import make_generator, stream_seed
 from .sampling import resample_saved
 
@@ -775,6 +775,272 @@ def save_e1_sample_figure(config, results, save_dir):
         fig.savefig(temp_path, dpi=145)
         temp_path.replace(path)
     return path
+
+
+def _select_e2_harmonics(K: int, latent_dim: int, grouping: str = "contiguous", max_rows: int = 4):
+    """Select up to max_rows harmonics highlighting both within-group coupling and cross-group independence."""
+    group_idx = fourier_group_indices(int(K), int(latent_dim), grouping).tolist()
+    if latent_dim == 1 or latent_dim == K or K <= max_rows:
+        harmonics = np.rint(np.linspace(1, K, min(K, max_rows))).astype(int).tolist()
+    else:
+        g0 = group_idx[0]
+        same_group = [h for h in range(1, K + 1) if group_idx[h - 1] == g0]
+        chosen = [1]
+        if len(same_group) > 1:
+            chosen.append(same_group[-1])
+        other_groups = sorted({g for g in group_idx if g != g0})
+        remaining_slots = max_rows - len(chosen)
+        if remaining_slots > 0 and other_groups:
+            if remaining_slots == 1:
+                chosen.append(K)
+            else:
+                pick_idx = np.rint(np.linspace(0, len(other_groups) - 1, min(remaining_slots, len(other_groups)))).astype(int)
+                picked_groups = list(dict.fromkeys(other_groups[i] for i in pick_idx))
+                for i, g in enumerate(picked_groups):
+                    members = [h for h in range(1, K + 1) if group_idx[h - 1] == g]
+                    chosen.append(members[-1] if i == len(picked_groups) - 1 else members[0])
+        harmonics = sorted(set(chosen))[:max_rows]
+    groups = [int(group_idx[h - 1]) + 1 for h in harmonics]
+    return np.asarray(harmonics, dtype=int), groups
+
+
+def _e2_intrinsic_sample_pairs(config, D, seed, v_features, x_features):
+    """Select matching generated E2 rows and ground truth across independent latent groups."""
+    K = int(config.harmonics)
+    d = int(config.fourier_latent_dim)
+    grouping = str(config.fourier_grouping)
+    if v_features.ndim != 2 or v_features.shape != x_features.shape or v_features.shape[1] != 2 * K:
+        raise ValueError(f"Expected paired v-pred and x-pred samples with shape (N, {2 * K})")
+    total = len(v_features)
+    if not total:
+        raise ValueError("No generated Fourier samples to plot")
+    harmonics, groups = _select_e2_harmonics(K, d, grouping=grouping)
+    count = min(total, 700)
+    row_rng = make_generator(stream_seed(seed, "e2i_plot_rows", D, d))
+    rows = torch.randperm(total, generator=row_rng)[:count]
+    phase_rng = make_generator(stream_seed(seed, "e2i_plot_truth", D, d))
+    scale = signal_scale(config, D)
+    if d == 1:
+        phases = 2 * torch.pi * torch.rand(count, dtype=torch.float64, generator=phase_rng)
+        truth = fourier_features(phases, K) * scale
+    else:
+        phases = 2 * torch.pi * torch.rand((count, d), dtype=torch.float64, generator=phase_rng)
+        truth = fourier_features(phases, K, latent_dim=d, grouping=grouping) * scale
+    features = {
+        "Ground truth": truth,
+        "v-pred": v_features[rows],
+        "x-pred": x_features[rows],
+    }
+    radius = scale / math.sqrt(K)
+    pairs = {
+        name: values.detach().cpu().reshape(count, K, 2)[:, harmonics - 1].double().numpy() / radius
+        for name, values in features.items()
+    }
+    return harmonics, groups, pairs
+
+
+def save_e2_intrinsic_sample_figure(config, results, save_dir, *, seed=None, D=None):
+    """Save E2 intrinsic-dimension harmonic projection and phase coupling visualization."""
+    seed = config.seeds[0] if seed is None else int(seed)
+    D = config.dimensions[0] if D is None else int(D)
+    if any((seed, D, pred) not in results for pred in ("v-pred", "x-pred")):
+        return None
+    harmonics, groups, samples = _e2_intrinsic_sample_pairs(
+        config,
+        D,
+        seed,
+        results[seed, D, "v-pred"]["samples_features"],
+        results[seed, D, "x-pred"]["samples_features"],
+    )
+    K = int(config.harmonics)
+    d = int(config.fourier_latent_dim)
+    grouping = str(config.fourier_grouping)
+    count = len(samples["Ground truth"])
+    colors = {"Ground truth": "#237364", **{p: _prediction_style(p)["color"] for p in ("v-pred", "x-pred")}}
+    multiple = len(harmonics) > 1
+    fig = Figure(figsize=(14.4 if multiple else 7.2, 1.95 * len(harmonics) + 1.55), layout="constrained")
+    fig.suptitle(
+        f"E2 Fourier samples (d={d}, K={K}, D={D}, {grouping}, seed {seed}, n={count})",
+        fontsize=14,
+        weight="bold",
+    )
+    sections = fig.subfigures(1, 2 if multiple else 1, squeeze=False, wspace=0.04)[0]
+    circles = sections[0].subplots(len(harmonics), 3, sharex=True, sharey=True, squeeze=False)
+    sections[0].suptitle("Harmonic projections", fontsize=12)
+    sections[0].supxlabel("Cosine and sine coordinates in units of the true radius", fontsize=10)
+    if multiple:
+        phase_axes = sections[1].subplots(len(harmonics) - 1, 3, sharex=True, sharey=True, squeeze=False)
+        sections[1].suptitle("Phase coupling vs. h = 1   ·   wrapped residual θₕ − hθ₁", fontsize=12)
+        sections[1].supxlabel("First-harmonic phase θ₁ (rad)   ·   omit pairs with either radius < 0.1", fontsize=10)
+    angle = np.linspace(0, 2 * np.pi, 257)
+    circle = np.stack((np.cos(angle), np.sin(angle)))
+    base_group = groups[0]
+    for col, (name, pairs) in enumerate(samples.items()):
+        dots = dict(s=6, color=colors[name], alpha=0.55, linewidths=0, zorder=2)
+        circles[0, col].set_title(name, color=colors[name], fontsize=11)
+        if multiple:
+            phase_axes[0, col].set_title(name, color=colors[name], fontsize=11)
+        for row, (harmonic, grp) in enumerate(zip(harmonics, groups)):
+            pair = pairs[:, row]
+            ax = circles[row, col]
+            ax.plot(*circle, lw=1, color="0.22", zorder=1)
+            ax.scatter(*pair.T, **dots)
+            ax.set(aspect="equal", xlim=(-1.4, 1.4), ylim=(-1.4, 1.4), xticks=(-1, 0, 1), yticks=(-1, 0, 1))
+            if col == 0:
+                ax.set_ylabel(f"h = {harmonic}" if d == 1 else f"h = {harmonic}\n(group {grp})")
+            outside = int((np.abs(pair) > 1.4).any(axis=1).sum())
+            if outside:
+                ax.text(
+                    0.03,
+                    0.96,
+                    f"{outside} outside",
+                    transform=ax.transAxes,
+                    va="top",
+                    fontsize=8,
+                    bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1),
+                )
+            if row == 0:
+                continue
+            ax = phase_axes[row - 1, col]
+            phase, residual = _e1_phase_residual(pairs[:, 0], pair, harmonic)
+            same_grp = grp == base_group
+            if same_grp:
+                ax.axhline(0, lw=1, color="0.22", zorder=1)
+            else:
+                ax.axhline(0, lw=0.8, ls="--", color="0.65", zorder=1)
+            ax.scatter(phase, residual, **dots)
+            ticks = [-np.pi, 0, np.pi]
+            ax.set(
+                xticks=ticks,
+                yticks=ticks,
+                xticklabels=["−π", "0", "π"],
+                yticklabels=["−π", "0", "π"],
+                xlim=(-np.pi, np.pi),
+                ylim=(-np.pi, np.pi),
+            )
+            if col == 0:
+                relation = "same grp" if same_grp else "indep. grp"
+                ax.set_ylabel(f"h = {harmonic}\n({relation})")
+            ax.text(
+                0.03,
+                0.96,
+                f"{count - len(phase)} omitted",
+                transform=ax.transAxes,
+                va="top",
+                fontsize=8,
+                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none", pad=1),
+            )
+    path = Path(save_dir) / f"e2_samples_d_{d}.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        temp_path = Path(tmp) / path.name
+        fig.savefig(temp_path, dpi=145)
+        temp_path.replace(path)
+    return path
+
+
+def generate_e2_intrinsic_sample_figures(
+    results_root: Path | str,
+    *,
+    save_dir: Path | str | None = None,
+    e1_source_dir: Path | str | None = None,
+    seed: int | None = None,
+):
+    """Generate E2 intrinsic-dimension sample figures directly from saved result.pt files (cross-backend)."""
+    from dataclasses import replace as dc_replace
+    from .config import experiment_preset
+
+    root = Path(results_root)
+    out_dir = Path(save_dir) if save_dir is not None else root / "samples"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    figures = {}
+
+    candidate_dirs = sorted(
+        (p for p in root.glob("d_*") if p.is_dir() and p.name[2:].isdigit()),
+        key=lambda p: int(p.name[2:]),
+    )
+    inferred_K = None
+    for variant_dir in candidate_dirs:
+        d_val = int(variant_dir.name[2:])
+        result_files = sorted(
+            p for p in variant_dir.rglob("result.pt") if "milestones" not in p.parts
+        )
+        if not result_files:
+            continue
+        chosen_file = None
+        if seed is not None:
+            for rf in result_files:
+                if f"seed_{int(seed)}" in rf.parts:
+                    chosen_file = rf
+                    break
+        if chosen_file is None:
+            chosen_file = result_files[0]
+        payload = torch.load(chosen_file, map_location="cpu", weights_only=False)
+        try:
+            settings = payload["settings"]
+            D = int(payload["D"])
+            s = int(payload["seed"])
+            K = int(settings["harmonics"])
+            inferred_K = K
+            grouping = str(settings.get("fourier_grouping", "contiguous"))
+            cfg = dc_replace(
+                experiment_preset("e2_intrinsic_dim"),
+                harmonics=K,
+                fourier_latent_dim=d_val,
+                fourier_grouping=grouping,
+                dimensions=(D,),
+                seeds=(s,),
+                signal_normalization=str(settings.get("signal_normalization", "unit_average_variance")),
+                device="cpu",
+            )
+            results = {(s, D, pred): rec for pred, rec in payload["records"].items()}
+            path = save_e2_intrinsic_sample_figure(cfg, results, out_dir, seed=s, D=D)
+            if path is not None:
+                figures[d_val] = path
+        finally:
+            del payload
+
+    # If d=1 was reused read-only from E1 (no local d_1 folder), pull it from e1_source_dir when available.
+    if 1 not in figures:
+        K_lookup = inferred_K or 64
+        e1_dir = Path(e1_source_dir) if e1_source_dir is not None else root.parent / "e1_fourier" / f"K_{K_lookup}"
+        if e1_dir.is_dir():
+            result_files = sorted(
+                p for p in e1_dir.rglob("result.pt") if "milestones" not in p.parts
+            )
+            chosen_file = None
+            if seed is not None:
+                for rf in result_files:
+                    if f"seed_{int(seed)}" in rf.parts:
+                        chosen_file = rf
+                        break
+            if chosen_file is None and result_files:
+                chosen_file = result_files[0]
+            if chosen_file is not None:
+                payload = torch.load(chosen_file, map_location="cpu", weights_only=False)
+                try:
+                    settings = payload["settings"]
+                    D = int(payload["D"])
+                    s = int(payload["seed"])
+                    K = int(settings["harmonics"])
+                    cfg = dc_replace(
+                        experiment_preset("e2_intrinsic_dim"),
+                        harmonics=K,
+                        fourier_latent_dim=1,
+                        fourier_grouping="contiguous",
+                        dimensions=(D,),
+                        seeds=(s,),
+                        signal_normalization=str(settings.get("signal_normalization", "unit_average_variance")),
+                        device="cpu",
+                    )
+                    results = {(s, D, pred): rec for pred, rec in payload["records"].items()}
+                    path = save_e2_intrinsic_sample_figure(cfg, results, out_dir, seed=s, D=D)
+                    if path is not None:
+                        figures[1] = path
+                finally:
+                    del payload
+
+    return dict(sorted(figures.items()))
 
 
 def plot_e1_summary(summary_df, per_t_df=None, save_dir=None, *, D=512, hidden_dim=256):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -1736,52 +1737,56 @@ def discover_compatible_checkpoints(
                 reason = f"load_error:{type(exc).__name__}"
                 info["skipped_reasons"][reason] = info["skipped_reasons"].get(reason, 0) + 1
                 continue
-            if not isinstance(payload, dict) or "settings" not in payload or "records" not in payload:
-                info["skipped_reasons"]["invalid_payload"] = info["skipped_reasons"].get("invalid_payload", 0) + 1
-                continue
-            settings = payload["settings"]
-            if settings.get("distribution") != "fourier":
-                info["skipped_reasons"]["non_fourier"] = info["skipped_reasons"].get("non_fourier", 0) + 1
-                continue
-            K = int(settings["harmonics"])
-            d = int(settings.get("dimensions_intrinsic", 1))
-            spec = bayes_specs.get((K, d))
-            if spec is None:
-                info["skipped_reasons"]["outside_e4a_grid"] = info["skipped_reasons"].get("outside_e4a_grid", 0) + 1
-                continue
-            cfg = spec["config"]
-            D = int(payload["D"])
-            seed = int(payload["seed"])
-            if D not in cfg.dimensions or seed not in cfg.seeds:
-                info["skipped_reasons"]["seed_or_dim_excluded"] = info["skipped_reasons"].get("seed_or_dim_excluded", 0) + 1
-                continue
-            parity_err = _settings_data_parity_error(settings, cfg, D)
-            if parity_err is not None:
-                info["skipped_reasons"][parity_err] = info["skipped_reasons"].get(parity_err, 0) + 1
-                continue
+            try:
+                if not isinstance(payload, dict) or "settings" not in payload or "records" not in payload:
+                    info["skipped_reasons"]["invalid_payload"] = info["skipped_reasons"].get("invalid_payload", 0) + 1
+                    continue
+                settings = dict(payload["settings"])
+                if settings.get("distribution") != "fourier":
+                    info["skipped_reasons"]["non_fourier"] = info["skipped_reasons"].get("non_fourier", 0) + 1
+                    continue
+                K = int(settings["harmonics"])
+                d = int(settings.get("dimensions_intrinsic", 1))
+                spec = bayes_specs.get((K, d))
+                if spec is None:
+                    info["skipped_reasons"]["outside_e4a_grid"] = info["skipped_reasons"].get("outside_e4a_grid", 0) + 1
+                    continue
+                cfg = spec["config"]
+                D = int(payload["D"])
+                seed = int(payload["seed"])
+                if D not in cfg.dimensions or seed not in cfg.seeds:
+                    info["skipped_reasons"]["seed_or_dim_excluded"] = info["skipped_reasons"].get("seed_or_dim_excluded", 0) + 1
+                    continue
+                parity_err = _settings_data_parity_error(settings, cfg, D)
+                if parity_err is not None:
+                    info["skipped_reasons"][parity_err] = info["skipped_reasons"].get(parity_err, 0) + 1
+                    continue
 
-            model_cfg = settings.get("model", {})
-            h = int(model_cfg.get("hidden_dim", 256))
-            source_dev = str(settings.get("device_type", "unknown"))
-            for pred, record in sorted(payload["records"].items()):
-                candidates.append(
-                    dict(
-                        source_experiment=exp_name,
-                        source_path=str(res_path),
-                        source_device_type=source_dev,
-                        K=K,
-                        d=d,
-                        linear_dim=2 * K,
-                        h=h,
-                        seed=seed,
-                        D=D,
-                        step=int(payload["step"]),
-                        prediction=str(pred),
-                        spec=spec,
-                        settings=settings,
+                model_cfg = settings.get("model", {})
+                h = int(model_cfg.get("hidden_dim", 256))
+                source_dev = str(settings.get("device_type", "unknown"))
+                step_val = int(payload["step"])
+                for pred in sorted(payload["records"].keys()):
+                    candidates.append(
+                        dict(
+                            source_experiment=exp_name,
+                            source_path=str(res_path),
+                            source_device_type=source_dev,
+                            K=K,
+                            d=d,
+                            linear_dim=2 * K,
+                            h=h,
+                            seed=seed,
+                            D=D,
+                            step=step_val,
+                            prediction=str(pred),
+                            spec=spec,
+                            settings=settings,
+                        )
                     )
-                )
-                info["matched_models"] += 1
+                    info["matched_models"] += 1
+            finally:
+                del payload
         discovery[exp_name] = info
     return candidates, discovery
 
@@ -1885,6 +1890,119 @@ def _comparison_stats_from_predictions(
     )
 
 
+def _prepare_comparison_reference(
+    f_bayes: torch.Tensor,
+    x64: torch.Tensor,
+    e64: torch.Tensor,
+    v_true: torch.Tensor,
+    x_true_sq: float,
+    t: torch.Tensor | float,
+    P64: torch.Tensor,
+) -> dict:
+    """Precompute Bayes target tensors once per (dataset, timestep) for reuse across all models."""
+    n_samples, D = x64.shape
+    t64 = torch.as_tensor(t, dtype=torch.float64, device="cpu")
+    if t64.ndim == 0:
+        t64 = t64.expand(n_samples)
+    z64 = t64[:, None] * x64 + (1.0 - t64[:, None]) * e64
+    x_bayes = f_bayes.detach().cpu().to(torch.float64) @ P64.T
+    v_bayes = (x_bayes - z64) / (1.0 - t64[:, None])
+    bayes_resid = v_bayes - v_true
+    denom_elems = float(n_samples * D)
+    bayes_v_mse = bayes_resid.square().sum().item() / denom_elems
+    bayes_x_nmse = (x_bayes - x64).square().sum().item() / x_true_sq
+    return dict(
+        x_bayes=x_bayes,
+        v_bayes=v_bayes,
+        bayes_resid=bayes_resid,
+        bayes_v_mse=bayes_v_mse,
+        bayes_x_nmse=bayes_x_nmse,
+        denom_elems=denom_elems,
+        x_true_sq=x_true_sq,
+    )
+
+
+@torch.no_grad()
+def _evaluate_model_against_reference(
+    model: Model,
+    x_true: torch.Tensor,
+    eps_noise: torch.Tensor,
+    t: torch.Tensor | float,
+    pred_type: str,
+    ref: dict,
+    x64: torch.Tensor,
+    v_true: torch.Tensor,
+    P64: torch.Tensor,
+    P64_T: torch.Tensor,
+    *,
+    denominator_eps: float,
+    eval_batch_size: int = 1024,
+) -> dict:
+    """Stream chunked model forward passes and exact float64 excess-error sums with bounded RAM."""
+    device = next(model.parameters()).device
+    dtype = next(model.parameters()).dtype
+    n_samples = x_true.shape[0]
+    t_cpu = torch.as_tensor(t, dtype=torch.float32, device="cpu")
+    if t_cpu.ndim == 0:
+        t_cpu = t_cpu.expand(n_samples)
+
+    x_bayes = ref["x_bayes"]
+    v_bayes = ref["v_bayes"]
+    bayes_resid = ref["bayes_resid"]
+
+    model_v_sq = 0.0
+    excess_v_sq = 0.0
+    excess_in_sub_sq = 0.0
+    excess_ortho_sq = 0.0
+    cross_dot = 0.0
+    model_x_sq = 0.0
+    excess_x_sq = 0.0
+
+    for start in range(0, n_samples, eval_batch_size):
+        stop = min(start + eval_batch_size, n_samples)
+        xb = x_true[start:stop].to(device=device, dtype=dtype)
+        eb = eps_noise[start:stop].to(device=device, dtype=dtype)
+        tb = t_cpu[start:stop].to(device=device, dtype=dtype)
+        zb = tb[:, None] * xb + (1.0 - tb[:, None]) * eb
+        out = model(zb, tb)
+        vp64 = _prediction_to_velocity(out, zb, tb, pred_type, denominator_eps=denominator_eps).detach().cpu().to(torch.float64)
+        xp64 = _prediction_to_x0(out, zb, tb, pred_type, denominator_eps=denominator_eps).detach().cpu().to(torch.float64)
+
+        v_true_b = v_true[start:stop]
+        v_bayes_b = v_bayes[start:stop]
+        diff_v = vp64 - v_bayes_b
+        diff_v_in_sub = diff_v @ P64
+
+        model_v_sq += (vp64 - v_true_b).square().sum().item()
+        excess_v_sq += diff_v.square().sum().item()
+        excess_in_sub_sq += diff_v_in_sub.square().sum().item()
+        excess_ortho_sq += (diff_v - diff_v_in_sub @ P64_T).square().sum().item()
+        cross_dot += (diff_v * bayes_resid[start:stop]).sum().item()
+
+        model_x_sq += (xp64 - x64[start:stop]).square().sum().item()
+        excess_x_sq += (xp64 - x_bayes[start:stop]).square().sum().item()
+
+    denom_elems = ref["denom_elems"]
+    x_true_sq = ref["x_true_sq"]
+    model_v_mse = model_v_sq / denom_elems
+    bayes_v_mse = ref["bayes_v_mse"]
+    excess_v_mse = excess_v_sq / denom_elems
+    return dict(
+        model_velocity_mse=model_v_mse,
+        bayes_velocity_mse=bayes_v_mse,
+        excess_velocity_mse=excess_v_mse,
+        excess_in_subspace_v_mse=excess_in_sub_sq / denom_elems,
+        excess_orthogonal_v_mse=excess_ortho_sq / denom_elems,
+        bayes_cross_term=2.0 * cross_dot / denom_elems,
+        bayes_variance_gap=model_v_mse - bayes_v_mse,
+        bayes_explained_fraction=bayes_v_mse / max(model_v_mse, 1e-12),
+        excess_to_bayes_ratio=excess_v_mse / max(bayes_v_mse, 1e-12),
+        model_x_nmse=model_x_sq / x_true_sq,
+        bayes_x_nmse=ref["bayes_x_nmse"],
+        excess_x_nmse=excess_x_sq / x_true_sq,
+    )
+
+
 def evaluate_models_against_bayes(
     bayes_output: dict | Path | str,
     *,
@@ -1908,6 +2026,7 @@ def evaluate_models_against_bayes(
     rt = detect_bayes_runtime(device=device, coarse_dtype=solver.coarse_dtype)
     eval_device = rt["device"]
 
+    t_start = time.monotonic()
     candidates, discovery = discover_compatible_checkpoints(
         specs,
         model_roots=model_roots,
@@ -1919,15 +2038,19 @@ def evaluate_models_against_bayes(
     for cand in candidates:
         by_dataset.setdefault((cand["K"], cand["d"], cand["seed"], cand["D"]), []).append(cand)
 
+    active_datasets = [(ds_key, group_cands) for ds_key, group_cands in sorted(by_dataset.items()) if ds_key in records]
+    print(
+        f"E4A checkpoint discovery: {len(candidates)} matched models across "
+        f"{len(active_datasets)}/{len(by_dataset)} cached datasets ({time.monotonic() - t_start:.1f}s)"
+    )
+
     comp_rows = []
     comp_per_t_rows = []
-    loaded_payload_cache: dict[str, dict] = {}
     parity_failures = []
 
-    for ds_key, group_cands in sorted(by_dataset.items()):
+    for ds_idx, (ds_key, group_cands) in enumerate(active_datasets, start=1):
+        ds_t0 = time.monotonic()
         K, d, seed, D = ds_key
-        if ds_key not in records:
-            continue
         spec = specs[(K, d)]
         cfg = spec["config"]
         bayes_rec = records[ds_key]
@@ -1937,6 +2060,10 @@ def evaluate_models_against_bayes(
 
         f_bayes_per_t = bayes_rec.get("f_bayes_per_t")
         if eval_per_t and f_bayes_per_t is None and cfg.denoising_eval_times:
+            print(
+                f"E4A compare [{ds_idx}/{len(active_datasets)}] K={K}, d={d}, seed={seed}: "
+                f"legacy cache missing f_bayes_per_t; computing and backfilling cache..."
+            )
             per_t_out = bayes_predict_features(
                 batch["features_true"],
                 batch["t_denoise"],
@@ -1948,48 +2075,92 @@ def evaluate_models_against_bayes(
                 device=rt["device"],
                 check_grid_convergence=False,
             )
-            f_bayes_per_t = per_t_out["per_t"]
+            f_bayes_per_t = {float(k): v.to(torch.float32) for k, v in per_t_out["per_t"].items()}
+            bayes_rec["f_bayes_per_t"] = f_bayes_per_t
+            cache_path = _cache_file_path(root, K, d, seed, D)
+            if cache_path.is_file():
+                try:
+                    cached_disk = torch.load(cache_path, map_location="cpu", weights_only=False)
+                    if isinstance(cached_disk, dict) and cached_disk.get("eval_data_fingerprint") == batch["eval_data_fingerprint"]:
+                        cached_disk["f_bayes_per_t"] = f_bayes_per_t
+                        _save_torch_atomic(cache_path, cached_disk)
+                except (OSError, RuntimeError, ValueError):
+                    pass
 
+        # Load each result.pt once for this dataset, extract only lightweight model weights/metrics,
+        # and discard full sample arrays immediately to prevent multi-GB RAM growth.
+        cands_by_path: dict[str, list[dict]] = {}
         for cand in group_cands:
-            src_path = cand["source_path"]
-            if src_path not in loaded_payload_cache:
-                loaded_payload_cache[src_path] = torch.load(src_path, map_location="cpu", weights_only=False)
-            payload = loaded_payload_cache[src_path]
+            cands_by_path.setdefault(cand["source_path"], []).append(cand)
 
-            saved_proj = payload.get("projection")
-            if saved_proj is None:
-                parity_failures.append(dict(source=src_path, reason="missing projection tensor"))
-                continue
-            proj_diff = float((saved_proj.detach().cpu().float() - P_cpu.float()).abs().max().item())
-            if proj_diff > projection_atol:
-                parity_failures.append(
-                    dict(source=src_path, reason=f"projection max diff {proj_diff:.3e} > {projection_atol}")
-                )
-                continue
+        loaded_models: list[dict] = []
+        for src_path, path_cands in cands_by_path.items():
+            payload = torch.load(src_path, map_location="cpu", weights_only=False)
+            try:
+                saved_proj = payload.get("projection")
+                if saved_proj is None:
+                    for _ in path_cands:
+                        parity_failures.append(dict(source=src_path, reason="missing projection tensor"))
+                    continue
+                proj_diff = float((saved_proj.detach().cpu().float() - P_cpu.float()).abs().max().item())
+                if proj_diff > projection_atol:
+                    for _ in path_cands:
+                        parity_failures.append(
+                            dict(source=src_path, reason=f"projection max diff {proj_diff:.3e} > {projection_atol}")
+                        )
+                    continue
+                for cand in path_cands:
+                    record = payload["records"][cand["prediction"]]
+                    metrics = record.get("metrics", {})
+                    loaded_models.append(
+                        dict(
+                            cand=cand,
+                            proj_diff=proj_diff,
+                            state_dict={k: v.detach().cpu().clone() for k, v in record["model_state_dict"].items()},
+                            saved_v_mse=float(metrics.get("heldout_velocity_mse", math.nan)),
+                            saved_x_nmse=float(metrics.get("converted_x_nmse", math.nan)),
+                        )
+                    )
+            finally:
+                del payload
 
-            record = payload["records"][cand["prediction"]]
-            model = _build_model_from_settings(D, cand["settings"], record["model_state_dict"], eval_device)
+        if not loaded_models:
+            continue
+
+        P64 = P_cpu.detach().cpu().to(torch.float64)
+        P64_T = P64.T.contiguous()
+        x64 = batch["x_denoise"].detach().cpu().to(torch.float64)
+        e64 = batch["eps_denoise"].detach().cpu().to(torch.float64)
+        v_true = x64 - e64
+        x_true_sq = max(x64.square().sum().item(), 1e-12)
+
+        ref_main = _prepare_comparison_reference(
+            f_bayes_main, x64, e64, v_true, x_true_sq, batch["t_denoise"], P64
+        )
+        passed_models: list[dict] = []
+        for item in loaded_models:
+            cand = item["cand"]
+            model = _build_model_from_settings(D, cand["settings"], item["state_dict"], eval_device)
             denom_eps = float(cand["settings"].get("sampling_denominator_eps", 0.05))
-            v_theta, x_theta = _forward_model_velocity_and_x0(
+            eval_bs = int(cand["settings"].get("eval_batch_size", 1024))
+            stats = _evaluate_model_against_reference(
                 model,
                 batch["x_denoise"],
                 batch["eps_denoise"],
                 batch["t_denoise"],
                 cand["prediction"],
+                ref_main,
+                x64,
+                v_true,
+                P64,
+                P64_T,
                 denominator_eps=denom_eps,
-                eval_batch_size=int(cand["settings"].get("eval_batch_size", 1024)),
+                eval_batch_size=eval_bs,
             )
-            stats = _comparison_stats_from_predictions(
-                v_theta,
-                x_theta,
-                f_bayes_main,
-                batch["x_denoise"],
-                batch["eps_denoise"],
-                batch["t_denoise"],
-                P_cpu,
-            )
-            saved_v_mse = float(record.get("metrics", {}).get("heldout_velocity_mse", math.nan))
-            saved_x_nmse = float(record.get("metrics", {}).get("converted_x_nmse", math.nan))
+            del model
+
+            saved_v_mse = item["saved_v_mse"]
+            saved_x_nmse = item["saved_x_nmse"]
             v_abs_diff = abs(stats["model_velocity_mse"] - saved_v_mse) if math.isfinite(saved_v_mse) else math.nan
             v_rel_diff = v_abs_diff / max(saved_v_mse, 1e-12) if math.isfinite(saved_v_mse) else math.nan
             sample_parity_ok = bool(
@@ -2000,7 +2171,7 @@ def evaluate_models_against_bayes(
             if not sample_parity_ok:
                 parity_failures.append(
                     dict(
-                        source=src_path,
+                        source=cand["source_path"],
                         prediction=cand["prediction"],
                         reason=f"recomputed v_mse={stats['model_velocity_mse']:.6f} vs saved={saved_v_mse:.6f}",
                     )
@@ -2018,8 +2189,8 @@ def evaluate_models_against_bayes(
                 steps=cand["step"],
                 prediction=cand["prediction"],
                 source_device_type=cand["source_device_type"],
-                source_path=src_path,
-                projection_max_diff=proj_diff,
+                source_path=cand["source_path"],
+                projection_max_diff=item["proj_diff"],
                 saved_velocity_mse=saved_v_mse,
                 saved_x_nmse=saved_x_nmse,
                 recomputed_vs_saved_v_mse_diff=v_abs_diff,
@@ -2028,28 +2199,35 @@ def evaluate_models_against_bayes(
                 unconverged_sample_count=bayes_rec["bayes_metrics"]["unconverged_sample_count"],
             )
             comp_rows.append(dict(row_meta, **stats))
+            passed_models.append(item)
+        del ref_main
 
-            if eval_per_t and f_bayes_per_t is not None:
-                for tv in cfg.denoising_eval_times:
-                    tv_f = float(tv)
-                    vt_theta, xt_theta = _forward_model_velocity_and_x0(
+        if eval_per_t and f_bayes_per_t is not None and passed_models:
+            for tv in cfg.denoising_eval_times:
+                tv_f = float(tv)
+                ref_t = _prepare_comparison_reference(
+                    f_bayes_per_t[tv_f], x64, e64, v_true, x_true_sq, tv_f, P64
+                )
+                for item in passed_models:
+                    cand = item["cand"]
+                    model = _build_model_from_settings(D, cand["settings"], item["state_dict"], eval_device)
+                    denom_eps = float(cand["settings"].get("sampling_denominator_eps", 0.05))
+                    eval_bs = int(cand["settings"].get("eval_batch_size", 1024))
+                    pt_stats = _evaluate_model_against_reference(
                         model,
                         batch["x_denoise"],
                         batch["eps_denoise"],
                         tv_f,
                         cand["prediction"],
+                        ref_t,
+                        x64,
+                        v_true,
+                        P64,
+                        P64_T,
                         denominator_eps=denom_eps,
-                        eval_batch_size=int(cand["settings"].get("eval_batch_size", 1024)),
+                        eval_batch_size=eval_bs,
                     )
-                    pt_stats = _comparison_stats_from_predictions(
-                        vt_theta,
-                        xt_theta,
-                        f_bayes_per_t[tv_f],
-                        batch["x_denoise"],
-                        batch["eps_denoise"],
-                        tv_f,
-                        P_cpu,
-                    )
+                    del model
                     comp_per_t_rows.append(
                         dict(
                             source_experiment=cand["source_experiment"],
@@ -2065,9 +2243,18 @@ def evaluate_models_against_bayes(
                             **pt_stats,
                         )
                     )
-            del model
+                del ref_t
 
-    loaded_payload_cache.clear()
+        del loaded_models, passed_models, x64, e64, v_true, P64, P64_T, batch
+        gc.collect()
+        if eval_device.startswith("cuda"):
+            torch.cuda.empty_cache()
+        print(
+            f"E4A compare [{ds_idx}/{len(active_datasets)}] K={K}, d={d}, seed={seed}: "
+            f"{len(group_cands)} models in {time.monotonic() - ds_t0:.1f}s "
+            f"(elapsed {time.monotonic() - t_start:.1f}s)"
+        )
+
     model_comparison = pd.DataFrame(comp_rows)
     model_comparison_per_t = pd.DataFrame(comp_per_t_rows)
 
